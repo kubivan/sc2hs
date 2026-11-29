@@ -13,7 +13,7 @@ import Data.Function (on)
 import Data.HashMap.Strict qualified as HashMap
 import Data.List (find, groupBy, isInfixOf, sortOn)
 import Data.Map qualified as Map
-import Data.Maybe (catMaybes)
+import Data.Maybe (catMaybes, isNothing)
 import Data.ProtoLens (defMessage)
 import Data.ProtoLens.Labels ()
 import Data.Sequence qualified as Seq
@@ -365,11 +365,11 @@ waitUntilBuildOrderComplete conn maxTicks startAgent = go 0 startAgent Nothing
                 queueCompleted =
                   case phase of
                     BuildArmyAndWin{} -> True
-                    BuildOrderExecutor bo _ _ -> null bo
+                    BuildOrderExecutor bo _ _ -> isNothing bo
                     Opening -> False
                 queueLens =
                   case phase of
-                    BuildOrderExecutor bo _ _ -> (length bo, activeIntentCount)
+                    BuildOrderExecutor bo _ _ -> (maybe 0 (const 1) bo, activeIntentCount)
                     _ -> (0, activeIntentCount)
                 status =
                   ( phaseName phase

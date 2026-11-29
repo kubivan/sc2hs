@@ -33,7 +33,6 @@ import SC2.Grid
   , addMark
   , canPlaceBuilding
   , findPlacementPoint
-  , findPlacementPointInRadius
   , removeMark
   )
 import SC2.Ids.AbilityId
@@ -74,29 +73,40 @@ data TrainUnitPhase
   | TUGathering Cost
   deriving (Show)
 
-{- | Declarative intent composition via andThen (fail-fast sequential),
-andThenAfterStart (sequential after a structure appears), and orElse (fallback-on-failure).
+{- | Declarative intent composition via sequential combinators and edge-triggered sequences.
 
 Production usage pattern in stepTowardsTechGoal or build-order sequencing:
-  buildPylonIntent `andThen` buildAssimilatorIntent `orElse` buildProbeIntent
+  buildPylonIntent `andThen` buildAssimilatorIntent
 
 Semantics:
   - andThen: left completes -> run right; left fails/timeout → fail parent (fail-fast)
-  - andThenAfterStart: left's building appears -> run right; otherwise behaves like andThen
-  - Placement hints pass through sequences but only affect PBuildStructureNear intents
-  - orElse: primary fails -> run fallback; primary succeeds -> return success (never switches on NeedPrerequisite)
-  - Cleanup: recursive walkthrough combinators; only active branch cleaned (prevents double-cleanup with reserves)
+  - PThen: activate the right intent when the left intent reaches its edge
+  - Cleanup: recursive walkthrough combinators; active sequence entries are cleaned
   - Timeout: uniform across all intents via buildPhaseTimedOut (build-phase only, no train timeout)
-  - Status propagation: NeedPrerequisite blocks both branches; running propagates from active branch
+  - Status propagation: NeedPrerequisite blocks sequence progression; running propagates from active entries
 -}
+data EdgeTrigger
+  = AfterIssue
+  | AfterSpawn
+  | AfterComplete
+  deriving (Eq, Show)
+
+data IntentPhase
+  = PhaseIssued
+  | PhaseSpawned
+  | PhaseCompleted
+
 data IntentProgram d
   = PBuildStructure UnitTypeId BuildStructurePhase
-  | PBuildStructureNear UnitTypeId BuildStructurePhase
   | PTrainUnit UnitTypeId TrainUnitPhase
   | PAndThen (IntentProgram d) (IntentProgram d)
-  | PAndThenAfterStart (IntentProgram d) (IntentProgram d)
-  | POrElse (IntentProgram d) (IntentProgram d)
-  | PWithPlacementHint TilePos (IntentProgram d)
+  | PThen EdgeTrigger (IntentProgram d) (IntentProgram d)
+  | PThenRunning EdgeTrigger (IntentBranch d) (IntentBranch d)
+  deriving (Show)
+
+data IntentBranch d
+  = BranchRunning (IntentProgram d)
+  | BranchFinished
   deriving (Show)
 
 -- A single tick is a small transition algebra: stay blocked until next frame,
@@ -142,6 +152,10 @@ data IntentRuntime d = IntentRuntime
   , intentStartedFrame :: Word32
   }
 
+data IntentsRuntime d = IntentsRuntime
+  { isrRunninIntents :: [IntentRuntime d]
+  }
+
 advanceRuntime :: IntentProgram d -> IntentRuntime d -> IntentRuntime d
 advanceRuntime nextProgram runtime = runtime{intentProgram = nextProgram}
 
@@ -163,27 +177,32 @@ feedbackRetentionFrames = 32
 intentBuildStructure :: UnitTypeId -> IntentProgram d
 intentBuildStructure uid = PBuildStructure uid BSReserving
 
-intentBuildStructureNearPrevious :: UnitTypeId -> IntentProgram d
-intentBuildStructureNearPrevious uid = PBuildStructureNear uid BSReserving
-
 intentTrainUnit :: UnitTypeId -> IntentProgram d
 intentTrainUnit uid = PTrainUnit uid TUWaiting
 
 andThen :: IntentProgram d -> IntentProgram d -> IntentProgram d
 andThen = PAndThen
 
-andThenAfterStart :: IntentProgram d -> IntentProgram d -> IntentProgram d
-andThenAfterStart = PAndThenAfterStart
+pThen :: EdgeTrigger -> IntentProgram d -> IntentProgram d -> IntentProgram d
+pThen = PThen
 
-orElse :: IntentProgram d -> IntentProgram d -> IntentProgram d
-orElse = POrElse
+afterIssue :: IntentProgram d -> IntentProgram d -> IntentProgram d
+afterIssue = pThen AfterIssue
+
+afterSpawn :: IntentProgram d -> IntentProgram d -> IntentProgram d
+afterSpawn = pThen AfterSpawn
+
+afterComplete :: IntentProgram d -> IntentProgram d -> IntentProgram d
+afterComplete = pThen AfterComplete
+
+infixr 1 `afterIssue`, `afterSpawn`, `afterComplete`
 
 intentExpandFull :: IntentProgram d
 intentExpandFull =
   intentBuildStructure ProtossNexus
-    `andThen` intentBuildStructure ProtossAssimilator
-    `andThen` intentBuildStructure ProtossPylon
-    `andThen` intentBuildStructure ProtossAssimilator
+    `afterSpawn` intentBuildStructure ProtossAssimilator
+    `afterSpawn` intentBuildStructure ProtossPylon
+    `afterSpawn` intentBuildStructure ProtossAssimilator
 
 matchIntentFromError :: [IssuedCommand] -> PendingActionError -> Maybe IntentId
 matchIntentFromError issued err =
@@ -209,17 +228,18 @@ cleanupIntent (PBuildStructure uid phase) =
       releaseLandTarget uid target
     BSAccepted _ target _ _ -> releaseLandTarget uid target
     BSMonitoring _ target -> releaseLandTarget uid target
-cleanupIntent (PBuildStructureNear uid phase) =
-  cleanupIntent (PBuildStructure uid phase)
 cleanupIntent (PTrainUnit _ phase) =
   case phase of
     TUWaiting -> pure ()
     -- Training reserve is released eagerly when the train command is issued.
     TUGathering _ -> pure ()
 cleanupIntent (PAndThen left _) = cleanupIntent left
-cleanupIntent (PAndThenAfterStart left _) = cleanupIntent left
-cleanupIntent (POrElse primary _) = cleanupIntent primary
-cleanupIntent (PWithPlacementHint _ program) = cleanupIntent program
+cleanupIntent (PThen _ left right) = cleanupIntent left >> cleanupIntent right
+cleanupIntent (PThenRunning _ left right) =
+  cleanupBranch left >> cleanupBranch right
+ where
+  cleanupBranch (BranchRunning program) = cleanupIntent program
+  cleanupBranch BranchFinished = pure ()
 
 stepBlockResult :: next -> StepMonad d (StepResult next)
 stepBlockResult = pure . StepBlock
@@ -249,30 +269,146 @@ andThenStep ::
   IntentProgram d -> IntentStepResult d -> IntentStepResult d
 andThenStep right leftStep =
   case leftStep of
-    StepDone IntentCompleted _ result ->
-      StepContinue (maybe right (`PWithPlacementHint` right) result)
+    StepDone IntentCompleted _ _ -> StepContinue right
     StepDone status activeLeft result -> StepDone status (PAndThen activeLeft right) result
     StepNeed uid -> StepNeed uid
     _ -> fmap (`PAndThen` right) leftStep
 
-andThenAfterStartStep :: IntentProgram d -> IntentStepResult d -> IntentStepResult d
-andThenAfterStartStep right leftStep =
-  case leftStep of
-    StepStarted pos _ -> StepContinue (PWithPlacementHint pos right)
-    StepDone IntentCompleted _ result ->
-      StepContinue (maybe right (`PWithPlacementHint` right) result)
-    StepDone status activeLeft result ->
-      StepDone status (PAndThenAfterStart activeLeft right) result
-    StepNeed uid -> StepNeed uid
-    _ -> fmap (`PAndThenAfterStart` right) leftStep
+pThenEdgeReached :: EdgeTrigger -> IntentProgram d -> IntentStepResult d -> Bool
+pThenEdgeReached trigger = isPhaseReached (triggerPhase trigger)
 
-orElseStep :: IntentProgram d -> IntentStepResult d -> IntentStepResult d
-orElseStep fallback primaryStep =
-  case primaryStep of
-    StepDone IntentFailed _ _ -> StepContinue fallback
-    StepDone status activePrimary result -> StepDone status (POrElse activePrimary fallback) result
-    StepNeed uid -> StepNeed uid
-    _ -> fmap (`POrElse` fallback) primaryStep
+triggerPhase :: EdgeTrigger -> IntentPhase
+triggerPhase AfterIssue = PhaseIssued
+triggerPhase AfterSpawn = PhaseSpawned
+triggerPhase AfterComplete = PhaseCompleted
+
+isPhaseReached :: IntentPhase -> IntentProgram d -> IntentStepResult d -> Bool
+isPhaseReached PhaseIssued program _ =
+  case program of
+    PBuildStructure _ (BSIssued _ _ _ _) -> True
+    PBuildStructure _ (BSAccepted _ _ _ _) -> True
+    PBuildStructure _ BSMonitoring{} -> True
+    PTrainUnit _ (TUGathering _) -> True
+    _ -> False
+isPhaseReached PhaseSpawned program result =
+  case result of
+    StepStarted _ _ -> True
+    _ ->
+      case program of
+        PBuildStructure _ BSMonitoring{} -> True
+        _ -> False
+isPhaseReached PhaseCompleted _ result =
+  case result of
+    StepDone IntentCompleted _ _ -> True
+    _ -> False
+
+pThenStep ::
+  (HasObs d, HasGrid d, HasReservedCost d) =>
+  EdgeTrigger ->
+  IntentId ->
+  IntentProgram d ->
+  IntentProgram d ->
+  StepMonad d (IntentStepResult d)
+pThenStep trigger iid left right =
+  do
+    leftResult <- tickProgram Nothing iid left
+    case leftResult of
+      StepNeed uid -> stepNeedResult uid
+      StepDone IntentFailed nextLeft _ ->
+        stepDoneResult (PThen trigger nextLeft right) IntentFailed Nothing
+      StepDone IntentCompleted _ _ -> tickProgram Nothing iid right
+      _ -> do
+        let nextLeft =
+              case leftResult of
+                StepBlock program -> program
+                StepContinue program -> program
+                StepStarted _ program -> program
+                StepDone status program hint -> program
+                StepNeed _ -> left
+        if pThenEdgeReached trigger nextLeft leftResult
+          then do
+            rightResult <- tickProgram Nothing iid right
+            pThenRunningStepResult trigger (BranchRunning nextLeft) right rightResult
+          else case leftResult of
+            StepBlock _ -> stepBlockResult (PThen trigger nextLeft right)
+            StepContinue _ -> stepContinueResult (PThen trigger nextLeft right)
+            StepStarted pos _ -> pure (StepStarted pos (PThen trigger nextLeft right))
+            StepDone status program hint -> stepDoneResult (PThen trigger program right) status hint
+            StepNeed uid -> stepNeedResult uid
+
+pThenRunningStepResult ::
+  EdgeTrigger ->
+  IntentBranch d ->
+  IntentProgram d ->
+  IntentStepResult d ->
+  StepMonad d (IntentStepResult d)
+pThenRunningStepResult trigger left right rightResult =
+  case rightResult of
+    StepNeed uid -> stepNeedResult uid
+    StepDone IntentFailed nextRight _ ->
+      stepDoneResult (PThenRunning trigger left (BranchRunning nextRight)) IntentFailed Nothing
+    StepDone IntentCompleted _ _ ->
+      stepBlockResult (PThenRunning trigger left BranchFinished)
+    StepBlock nextRight ->
+      stepBlockResult (PThenRunning trigger left (BranchRunning nextRight))
+    StepContinue nextRight ->
+      stepContinueResult (PThenRunning trigger left (BranchRunning nextRight))
+    StepStarted pos nextRight ->
+      pure (StepStarted pos (PThenRunning trigger left (BranchRunning nextRight)))
+
+pThenRunningStep ::
+  (HasObs d, HasGrid d, HasReservedCost d) =>
+  EdgeTrigger ->
+  IntentId ->
+  IntentBranch d ->
+  IntentBranch d ->
+  StepMonad d (IntentStepResult d)
+pThenRunningStep trigger iid left right = do
+  leftResult <- tickBranch left
+  rightResult <- tickBranch right
+
+  let leftNeed = branchNeed leftResult
+      rightNeed = branchNeed rightResult
+      nextLeft = advanceBranch left leftResult
+      nextRight = advanceBranch right rightResult
+      leftFailed = branchFailed leftResult
+      rightFailed = branchFailed rightResult
+      blocked = branchBlocked leftResult || branchBlocked rightResult
+  case (leftNeed, rightNeed) of
+    (Just uid, _) -> stepNeedResult uid
+    (_, Just uid) -> stepNeedResult uid
+    (Nothing, Nothing) ->
+      if leftFailed || rightFailed
+        then
+          stepDoneResult (PThenRunning trigger nextLeft nextRight) IntentFailed Nothing
+        else case (nextLeft, nextRight) of
+          (BranchFinished, BranchFinished) ->
+            stepDoneResult (PThenRunning trigger BranchFinished BranchFinished) IntentCompleted Nothing
+          _ ->
+            let next = PThenRunning trigger nextLeft nextRight
+             in if blocked then stepBlockResult next else stepContinueResult next
+ where
+  tickBranch BranchFinished = pure Nothing
+  tickBranch (BranchRunning program) = Just <$> tickProgram Nothing iid program
+
+  branchNeed Nothing = Nothing
+  branchNeed (Just (StepNeed uid)) = Just uid
+  branchNeed _ = Nothing
+
+  branchFailed (Just (StepDone IntentFailed _ _)) = True
+  branchFailed _ = False
+
+  branchBlocked (Just (StepBlock _)) = True
+  branchBlocked _ = False
+
+  advanceBranch BranchFinished _ = BranchFinished
+  advanceBranch (BranchRunning _) Nothing = BranchFinished
+  advanceBranch _ (Just (StepDone IntentCompleted _ _)) = BranchFinished
+  advanceBranch _ (Just (StepBlock next)) = BranchRunning next
+  advanceBranch _ (Just (StepContinue next)) = BranchRunning next
+  advanceBranch _ (Just (StepStarted _ next)) = BranchRunning next
+  advanceBranch _ (Just (StepDone _ next _)) = BranchRunning next
+  advanceBranch active (Just (StepNeed _)) = active
 
 -- processActionErrorFeedback ::
 --     (HasObs d, HasBuildIntents d, HasReservedCost d, HasGrid d) =>
@@ -434,10 +570,9 @@ tickBuildPhase ::
   (HasObs d, HasGrid d, HasReservedCost d) =>
   IntentId ->
   UnitTypeId ->
-  Maybe TilePos ->
   BuildStructurePhase ->
   StepMonad d BuildPhaseStepResult
-tickBuildPhase iid uid placementHint currentPhase =
+tickBuildPhase iid uid currentPhase =
   let goNextFrame = stepBlockResult
       goNextTick = stepContinueResult
       retryNextFrame = goNextFrame currentPhase
@@ -460,13 +595,16 @@ tickBuildPhase iid uid placementHint currentPhase =
           case mbBuilder of
             Nothing -> retryNextFrame
             Just builder -> do
-              placement <- maybe (findPlacementTarget uid) (findPlacementTargetNear uid) placementHint
+              placement <- findPlacementTarget uid
               expectingPylonSupport <- expectingPylons
               case placement of
                 Nothing ->
-                  if expectingPylonSupport
-                    then retryNextFrame
-                    else stepNeedResult ProtossPylon
+                  case uid of
+                    ProtossAssimilator -> retryNextFrame
+                    _ ->
+                      if expectingPylonSupport
+                        then retryNextFrame
+                        else stepNeedResult ProtossPylon
                 Just target -> do
                   commandMove builder target
                   frame <- (^. #gameLoop) <$> agentObs
@@ -539,17 +677,7 @@ tickBuildStructure ::
   BuildStructurePhase ->
   StepMonad d (IntentStepResult d)
 tickBuildStructure iid uid phase =
-  fmap (fmap (PBuildStructure uid)) (tickBuildPhase iid uid Nothing phase)
-
-tickBuildStructureNear ::
-  (HasObs d, HasGrid d, HasReservedCost d) =>
-  IntentId ->
-  UnitTypeId ->
-  Maybe TilePos ->
-  BuildStructurePhase ->
-  StepMonad d (IntentStepResult d)
-tickBuildStructureNear iid uid hint phase =
-  fmap (fmap (PBuildStructureNear uid)) (tickBuildPhase iid uid hint phase)
+  fmap (fmap (PBuildStructure uid)) (tickBuildPhase iid uid phase)
 
 tickTrainUnit ::
   (HasObs d, HasReservedCost d) =>
@@ -602,14 +730,10 @@ tickProgram ::
   IntentProgram d ->
   StepMonad d (IntentStepResult d)
 tickProgram _ iid (PBuildStructure uid phase) = tickBuildStructure iid uid phase
-tickProgram hint iid (PBuildStructureNear uid phase) = tickBuildStructureNear iid uid hint phase
-tickProgram hint iid (PTrainUnit uid phase) = tickTrainUnit iid uid phase
+tickProgram _ iid (PTrainUnit uid phase) = tickTrainUnit iid uid phase
 tickProgram hint iid (PAndThen left right) = andThenStep right <$> tickProgram hint iid left
-tickProgram hint iid (PAndThenAfterStart left right) =
-  andThenAfterStartStep right <$> tickProgram hint iid left
-tickProgram hint iid (POrElse primary fallback) = orElseStep fallback <$> tickProgram hint iid primary
-tickProgram _ iid (PWithPlacementHint hint program) =
-  fmap (PWithPlacementHint hint) <$> tickProgram (Just hint) iid program
+tickProgram _ iid (PThen trigger left right) = pThenStep trigger iid left right
+tickProgram _ iid (PThenRunning trigger left right) = pThenRunningStep trigger iid left right
 
 runIntent ::
   (HasObs d, HasGrid d, HasReservedCost d) =>
@@ -637,12 +761,10 @@ intentTick rt = do
   traceM . fmt $ "[intent][" +|| intentId rt ||+ "] " +|| intentProgram rt ||+ ""
   case intentProgram rt of
     PBuildStructure _ phase -> traceBuilderOrders (intentId rt) phase
-    PBuildStructureNear _ phase -> traceBuilderOrders (intentId rt) phase
     PTrainUnit _ _ -> pure ()
     PAndThen _ _ -> pure ()
-    PAndThenAfterStart _ _ -> pure ()
-    POrElse _ _ -> pure ()
-    PWithPlacementHint _ _ -> pure ()
+    PThen _ _ _ -> pure ()
+    PThenRunning _ _ _ -> pure ()
   tickProgram Nothing (intentId rt) (intentProgram rt)
 
 spawnIntentUnique :: (HasBuildIntents d, HasObs d) => IntentId -> IntentProgram d -> StepMonad d ()

@@ -1,8 +1,5 @@
 module PlanM where
 
-import Control.Monad (void)
-import Control.Monad.Trans.Class (lift)
-import Control.Monad.Trans.Maybe (MaybeT (..), runMaybeT)
 import Data.Map qualified as Map
 import Debug.Trace (traceM)
 import Fmt (fmt, (+||), (||+))
@@ -11,34 +8,23 @@ import Lens.Micro
 import SC2.Ids.UnitTypeId (UnitTypeId)
 import StepMonad
 
-data BOStep
-  = BOBuild UnitTypeId
-  | BOTrain UnitTypeId
-  deriving (Eq, Show)
+type BuildOrder d = Maybe (IntentProgram d)
 
-type BuildOrder = [BOStep]
+boFromUnits :: [UnitTypeId] -> BuildOrder d
+boFromUnits [] = Nothing
+boFromUnits units =
+  Just (foldr1 andThen (map intentBuildStructure units))
 
-boFromUnits :: [UnitTypeId] -> BuildOrder
-boFromUnits = map BOBuild
-
-boCurrentStep :: BuildOrder -> Maybe BOStep
-boCurrentStep [] = Nothing
-boCurrentStep (step : _) = Just step
-
-boToIntent :: BOStep -> IntentProgram d
-boToIntent (BOBuild uid) = intentBuildStructure uid
-boToIntent (BOTrain uid) = intentTrainUnit uid
-
-spawnCurrentStepIntent :: (HasObs d, HasBuildIntents d) => IntentId -> BOStep -> StepMonad d ()
-spawnCurrentStepIntent iid step = spawnIntent iid (boToIntent step)
+buildOrderIntentId :: IntentId
+buildOrderIntentId = IntentId "build-order"
 
 runBO ::
   (HasObs d, HasGrid d, HasBuildIntents d, HasReservedCost d) =>
-  IntentOutcomeStore -> BuildOrder -> StepMonad d BuildOrder
-runBO _ [] = pure []
-runBO outcomes order@(step : rest) = do
+  IntentOutcomeStore -> BuildOrder d -> StepMonad d (BuildOrder d)
+runBO _ Nothing = pure Nothing
+runBO outcomes (Just program) = do
   frame <- agentObs <&> (^. #gameLoop)
-  let boIntentId = IntentId (fmt $ "bo-" +|| length order ||+ "-" +|| step ||+ "")
+  let boIntentId = buildOrderIntentId
   active <- intentExists boIntentId
   let status = Map.lookup boIntentId outcomes
   traceM . fmt $
@@ -52,10 +38,10 @@ runBO outcomes order@(step : rest) = do
       +|| status
       ||+ ""
   if status == Just IntentCompleted
-    then pure rest
+    then pure Nothing
     else
       if active
-        then pure order
+        then pure (Just program)
         else do
-          spawnCurrentStepIntent boIntentId step
-          pure order
+          spawnIntent boIntentId program
+          pure (Just program)

@@ -84,7 +84,7 @@ import Data.HashMap.Strict qualified as HashMap
 import Data.HashSet qualified as HashSet
 import Data.List (isPrefixOf, partition, sortOn)
 import Data.Map qualified as Map
-import Data.Maybe (fromJust, isJust, listToMaybe, mapMaybe, maybeToList)
+import Data.Maybe (fromJust, isJust, isNothing, listToMaybe, mapMaybe, maybeToList)
 
 import Data.Set qualified as Set
 import Data.Word (Word32)
@@ -177,7 +177,7 @@ stepTowardsTechGoal goal = do
 
 data BotPhase
   = Opening
-  | BuildOrderExecutor BuildOrder Observation UnitAbilities
+  | BuildOrderExecutor (BuildOrder BotDynamicState) Observation UnitAbilities
   | BuildArmyAndWin Observation [Tech]
 
 strBotPhase :: BotPhase -> String
@@ -355,6 +355,7 @@ reassignIdleProbes = do
 buildPylons :: (HasObs d, HasGrid d, HasBuildIntents d, HasReservedCost d) => StepMonad d ()
 buildPylons = do
   obs <- agentObs
+  buildOrderActive <- intentExists buildOrderIntentId
   let foodCap = fromIntegral $ obs ^. (#playerCommon . #foodCap) -- `Utils.debug` ("minerals: " ++ show minerals)
       foodUsed = fromIntegral $ obs ^. (#playerCommon . #foodUsed)
 
@@ -374,7 +375,7 @@ buildPylons = do
       expectedFoodCap = 8 * incompletePylonsCount + 8 * orderedPylonsCount
 
   -- TODO:
-  when (foodCap + expectedFoodCap - foodUsed < 2) $
+  when (not buildOrderActive && foodCap + expectedFoodCap - foodUsed < 2) $
     spawnIntentUnique (IntentId "buildPylons") (intentBuildStructure ProtossPylon)
 
 debugUnitPos = do
@@ -646,17 +647,24 @@ trainMassUnit uid = unlessM isFullLimit $ do
   obs <- agentObs
   si <- agentStatic
   urate <- unitCostRate uid
-  let resources = obsResources obs
-      income = incomeRate . rate . dsResourceRateState $ ds
+  let income = incomeRate . rate . dsResourceRateState $ ds
       spent = consumptionRate . rate . dsResourceRateState $ ds
       quota = income - spent
-      minRatio = mineralRate quota / mineralRate urate
-      gasRatio = gasRate quota / gasRate urate
-
       ability = unitToAbility (unitTraits si) uid
       producerType = abilityExecutor HashMap.! ability
 
-  let maxToTrain = floor (min minRatio gasRatio)
+  let producerTarget =
+        targetProducerCount
+          quota
+          urate
+          ( 4
+              * length
+                ( runC $
+                    unitsSelf obs
+                      .| unitTypeC ProtossNexus
+                      .| filterC ((== 1) . view #buildProgress)
+                )
+          )
       producersLen =
         (length $ runC $ unitsSelf obs .| unitTypeC producerType)
           + ( length $
@@ -665,20 +673,13 @@ trainMassUnit uid = unlessM isFullLimit $ do
                     .| unitTypeC ProtossProbe
                     .| filterC (\u -> unitHasOrder (unitToAbility (unitTraits si) producerType) u)
             )
-      producersMaxLen =
-        4
-          * ( length $
-                runC $
-                  unitsSelf obs .| unitTypeC ProtossNexus .| filterC ((== 1) . view #buildProgress)
-            )
       producersIdle =
         runC $
           unitsSelf obs .| unitTypeC producerType .| filterC ((== 1) . view #buildProgress) .| unitIdleC
 
-  producerCost <- agentUnitCost producerType
-  traceM . fmt $ "!!! TRAIN MAX: CAN BUILD " +|| maxToTrain ||+ " " +|| uid ||+ ""
+  traceM . fmt $ "!!! TRAIN MAX: CAN BUILD " +|| producerTarget ||+ " " +|| uid ||+ ""
   traceM . fmt $ "!!! BUILD PRODUCERS:  " +|| producersLen ||+ " " +|| uid ||+ ""
-  if maxToTrain > producersLen && producersLen <= producersMaxLen
+  if producerTarget > producersLen
     then
       mapM_
         ( \i ->
@@ -686,14 +687,30 @@ trainMassUnit uid = unlessM isFullLimit $ do
               (IntentId (fmt $ "build-" +|| producerType ||+ i ||+ ""))
               (intentBuildStructure producerType)
         )
-        [1 .. (maxToTrain - producersLen)]
+        [producersLen + 1 .. producerTarget]
     -- spent minerals
     else
       mapM_
         ( \sp ->
-            spawnIntentUnique (IntentId (fmt $ "train-" +|| uid ||+ (sp ^. #tag) ||+ "")) (intentTrainUnit uid)
+            spawnIntentUnique
+              (IntentId (fmt $ "train-" +|| uid ||+ (sp ^. #tag) ||+ ""))
+              (intentTrainUnit uid)
         )
         producersIdle
+
+targetProducerCount :: CostRate -> CostRate -> Int -> Int
+targetProducerCount quota unitRate producerCap =
+  case resourceTargets of
+    [] -> max 0 producerCap
+    _ -> min (max 0 producerCap) (max 0 (ceiling (minimum resourceTargets)))
+ where
+  resourceTargets =
+    [ mineralRate quota / mineralRate unitRate
+    | mineralRate unitRate > 0
+    ]
+      ++ [ gasRate quota / gasRate unitRate
+         | gasRate unitRate > 0
+         ]
 
 agentUpdateGridIfNeeded :: (HasGrid d, HasObs d) => Observation -> StepMonad d ()
 agentUpdateGridIfNeeded oldObs = do
@@ -800,13 +817,13 @@ agentStepPhase Opening =
         --   , ProtossAssimilator
         --   ]
         opening =
-          [ ProtossPylon
-          , ProtossAssimilator
-          , ProtossGateway
-          , ProtossAssimilator
-          , ProtossCyberneticsCore
-          , ProtossNexus
-          ]
+          Just $
+            intentBuildStructure ProtossPylon
+              `afterSpawn` intentBuildStructure ProtossAssimilator
+              `afterComplete` intentBuildStructure ProtossGateway
+              `afterSpawn` intentBuildStructure ProtossAssimilator
+              `afterSpawn` intentBuildStructure ProtossCyberneticsCore
+              `afterSpawn` intentBuildStructure ProtossNexus
     -- expandBuild =
     --   [ ProtossNexus
     --   , ProtossRoboticsFacility
@@ -818,7 +835,7 @@ agentStepPhase Opening =
 
     agentModifyGrid (gridUpdate obs)
     issueSelfCommandReserveAware NEXUSTRAINPROBE nexus
-    return $ BuildOrderExecutor (boFromUnits opening) obs (HashMap.fromList [])
+    return $ BuildOrderExecutor opening obs (HashMap.fromList [])
 agentStepPhase (BuildOrderExecutor buildOrder obsPrev abilitiesPrev) =
   {-# SCC "agentStep:BuildOrderExecutor" #-}
   do
@@ -833,7 +850,7 @@ agentStepPhase (BuildOrderExecutor buildOrder obsPrev abilitiesPrev) =
     buildOrder' <- runBO outcomes buildOrder
     boIntentActive <- hasActiveBoIntent
     unless boIntentActive trainProbes
-    if null buildOrder'
+    if isNothing buildOrder'
       then do
         -- transit
         return $ BuildArmyAndWin obs deathBall
