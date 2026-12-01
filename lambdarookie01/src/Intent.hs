@@ -1,19 +1,24 @@
+{-# LANGUAGE GeneralizedNewtypeDeriving #-}
+
 module Intent where
 
 import Actions (Action (PointCommand, SelfCommand, UnitCommand), UnitTag)
 import AgentBulidUtils
 import Conduit (filterC, findC, runConduitPure, (.|))
+import Control.Monad (foldM)
+import Control.Monad.State.Strict (State, get, modify', put, runState)
 import Data.Function (on)
 import Data.Functor ((<&>))
 import Data.HashMap.Strict qualified as HashMap
 import Data.List (find, sortBy)
 import Data.Map (Map)
 import Data.Map qualified as Map
-import Data.Maybe (catMaybes, fromJust, fromMaybe, isNothing, listToMaybe)
+import Data.Maybe (catMaybes, fromJust, fromMaybe, isJust, isNothing, listToMaybe)
 import Data.Set qualified as Set
 import Data.Word (Word32)
 import Debug.Trace (trace, traceM)
-import Fmt (build, fmt, (+||), (||+))
+import Fmt (fmt, (+||), (||+))
+import Fmt qualified
 import Footprint (getFootprint)
 import Lens.Micro (Lens', (%~), (.~), (^.))
 import Lens.Micro.Extras
@@ -73,17 +78,9 @@ data TrainUnitPhase
   | TUGathering Cost
   deriving (Show)
 
-{- | Declarative intent composition via sequential combinators and edge-triggered sequences.
-
-Production usage pattern in stepTowardsTechGoal or build-order sequencing:
-  buildPylonIntent `andThen` buildAssimilatorIntent
-
-Semantics:
-  - andThen: left completes -> run right; left fails/timeout → fail parent (fail-fast)
-  - PThen: activate the right intent when the left intent reaches its edge
-  - Cleanup: recursive walkthrough combinators; active sequence entries are cleaned
-  - Timeout: uniform across all intents via buildPhaseTimedOut (build-phase only, no train timeout)
-  - Status propagation: NeedPrerequisite blocks sequence progression; running propagates from active entries
+{- | A workflow is declared with ordinary do-notation, then interpreted as a
+graph whose nodes are existing build/train intents and whose edges use task
+milestones. Independent nodes remain runnable while other nodes are active.
 -}
 data EdgeTrigger
   = AfterIssue
@@ -96,17 +93,32 @@ data IntentPhase
   | PhaseSpawned
   | PhaseCompleted
 
+newtype IntentNodeRef = IntentNodeRef Int
+  deriving (Eq, Ord, Show)
+
+data WorkflowNodeStatus
+  = NodePending
+  | NodeActive
+  | NodeCompleted
+  | NodeFailed
+  deriving (Eq, Show)
+
+data WorkflowNode d = WorkflowNode
+  { workflowNodeRef :: IntentNodeRef
+  , workflowNodeDependencies :: [(IntentNodeRef, EdgeTrigger)]
+  , workflowNodeAnchor :: Maybe IntentNodeRef
+  , workflowNodeProgram :: IntentProgram d
+  , workflowNodeStatus :: WorkflowNodeStatus
+  }
+  deriving (Show)
+
+newtype IntentWorkflow d a = IntentWorkflow (State (Int, [WorkflowNode d]) a)
+  deriving (Functor, Applicative, Monad)
+
 data IntentProgram d
   = PBuildStructure UnitTypeId BuildStructurePhase
   | PTrainUnit UnitTypeId TrainUnitPhase
-  | PAndThen (IntentProgram d) (IntentProgram d)
-  | PThen EdgeTrigger (IntentProgram d) (IntentProgram d)
-  | PThenRunning EdgeTrigger (IntentBranch d) (IntentBranch d)
-  deriving (Show)
-
-data IntentBranch d
-  = BranchRunning (IntentProgram d)
-  | BranchFinished
+  | PWorkflow [WorkflowNode d]
   deriving (Show)
 
 -- A single tick is a small transition algebra: stay blocked until next frame,
@@ -131,6 +143,7 @@ instance Functor StepResult where
 type IntentStepResult d = StepResult (IntentProgram d)
 type BuildPhaseStepResult = StepResult BuildStructurePhase
 type TrainPhaseStepResult = StepResult TrainUnitPhase
+type WorkflowStepResult d = StepResult (IntentProgram d)
 
 data PendingActionError = PendingActionError
   { paeUnitTag :: UnitTag
@@ -180,29 +193,79 @@ intentBuildStructure uid = PBuildStructure uid BSReserving
 intentTrainUnit :: UnitTypeId -> IntentProgram d
 intentTrainUnit uid = PTrainUnit uid TUWaiting
 
-andThen :: IntentProgram d -> IntentProgram d -> IntentProgram d
-andThen = PAndThen
+workflow :: IntentWorkflow d a -> IntentProgram d
+workflow (IntentWorkflow builder) =
+  let (_, (_, nodes)) = runState builder (0, [])
+   in PWorkflow nodes
 
-pThen :: EdgeTrigger -> IntentProgram d -> IntentProgram d -> IntentProgram d
-pThen = PThen
+build :: UnitTypeId -> IntentWorkflow d IntentNodeRef
+build = addWorkflowNode Nothing
 
-afterIssue :: IntentProgram d -> IntentProgram d -> IntentProgram d
-afterIssue = pThen AfterIssue
+buildNear :: IntentNodeRef -> UnitTypeId -> IntentWorkflow d IntentNodeRef
+buildNear anchor = addWorkflowNode (Just anchor)
 
-afterSpawn :: IntentProgram d -> IntentProgram d -> IntentProgram d
-afterSpawn = pThen AfterSpawn
+addWorkflowNode :: Maybe IntentNodeRef -> UnitTypeId -> IntentWorkflow d IntentNodeRef
+addWorkflowNode anchor uid = IntentWorkflow $ do
+  (nextId, nodes) <- get
+  let ref = IntentNodeRef nextId
+      node =
+        WorkflowNode
+          { workflowNodeRef = ref
+          , workflowNodeDependencies = []
+          , workflowNodeAnchor = anchor
+          , workflowNodeProgram = intentBuildStructure uid
+          , workflowNodeStatus = NodePending
+          }
+  put (nextId + 1, nodes ++ [node])
+  pure ref
 
-afterComplete :: IntentProgram d -> IntentProgram d -> IntentProgram d
-afterComplete = pThen AfterComplete
+afterIssue ::
+  IntentNodeRef ->
+  IntentWorkflow d IntentNodeRef ->
+  IntentWorkflow d IntentNodeRef
+afterIssue = startAfter AfterIssue
 
-infixr 1 `afterIssue`, `afterSpawn`, `afterComplete`
+afterSpawn ::
+  IntentNodeRef ->
+  IntentWorkflow d IntentNodeRef ->
+  IntentWorkflow d IntentNodeRef
+afterSpawn = startAfter AfterSpawn
+
+afterComplete ::
+  IntentNodeRef ->
+  IntentWorkflow d IntentNodeRef ->
+  IntentWorkflow d IntentNodeRef
+afterComplete = startAfter AfterComplete
+
+startAfter ::
+  EdgeTrigger ->
+  IntentNodeRef ->
+  IntentWorkflow d IntentNodeRef ->
+  IntentWorkflow d IntentNodeRef
+startAfter trigger parent action = do
+  child <- action
+  IntentWorkflow $ modify' $ \(nextId, nodes) ->
+    ( nextId
+    , map
+        ( \node ->
+            if workflowNodeRef node == child
+              then
+                node
+                  { workflowNodeDependencies =
+                      workflowNodeDependencies node ++ [(parent, trigger)]
+                  }
+              else node
+        )
+        nodes
+    )
+  pure child
 
 intentExpandFull :: IntentProgram d
-intentExpandFull =
-  intentBuildStructure ProtossNexus
-    `afterSpawn` intentBuildStructure ProtossAssimilator
-    `afterSpawn` intentBuildStructure ProtossPylon
-    `afterSpawn` intentBuildStructure ProtossAssimilator
+intentExpandFull = workflow $ do
+  nexus <- build ProtossNexus
+  pylon <- afterSpawn nexus (buildNear nexus ProtossPylon)
+  assimilator <- afterSpawn pylon (buildNear pylon ProtossAssimilator)
+  afterComplete assimilator (buildNear pylon ProtossAssimilator)
 
 matchIntentFromError :: [IssuedCommand] -> PendingActionError -> Maybe IntentId
 matchIntentFromError issued err =
@@ -227,19 +290,20 @@ cleanupIntent (PBuildStructure uid phase) =
       agentModifyReservedCost (+ cost)
       releaseLandTarget uid target
     BSAccepted _ target _ _ -> releaseLandTarget uid target
-    BSMonitoring _ target -> releaseLandTarget uid target
+    BSMonitoring _ _ -> pure ()
 cleanupIntent (PTrainUnit _ phase) =
   case phase of
     TUWaiting -> pure ()
     -- Training reserve is released eagerly when the train command is issued.
     TUGathering _ -> pure ()
-cleanupIntent (PAndThen left _) = cleanupIntent left
-cleanupIntent (PThen _ left right) = cleanupIntent left >> cleanupIntent right
-cleanupIntent (PThenRunning _ left right) =
-  cleanupBranch left >> cleanupBranch right
+cleanupIntent (PWorkflow nodes) =
+  mapM_ cleanupNode nodes
  where
-  cleanupBranch (BranchRunning program) = cleanupIntent program
-  cleanupBranch BranchFinished = pure ()
+  cleanupNode node =
+    case workflowNodeStatus node of
+      NodeActive -> cleanupIntent (workflowNodeProgram node)
+      NodeFailed -> cleanupIntent (workflowNodeProgram node)
+      _ -> pure ()
 
 stepBlockResult :: next -> StepMonad d (StepResult next)
 stepBlockResult = pure . StepBlock
@@ -256,187 +320,118 @@ stepDoneResult next status = pure . StepDone status next
 stepNeedResult :: UnitTypeId -> StepMonad d (StepResult next)
 stepNeedResult = pure . StepNeed
 
-stepBlock :: IntentProgram d -> StepMonad d (IntentStepResult d)
-stepBlock = stepBlockResult
-
-stepContinue :: IntentProgram d -> StepMonad d (IntentStepResult d)
-stepContinue = stepContinueResult
-
-stepNeed :: UnitTypeId -> StepMonad d (IntentStepResult d)
-stepNeed = stepNeedResult
-
-andThenStep ::
-  IntentProgram d -> IntentStepResult d -> IntentStepResult d
-andThenStep right leftStep =
-  case leftStep of
-    StepDone IntentCompleted _ _ -> StepContinue right
-    StepDone status activeLeft result -> StepDone status (PAndThen activeLeft right) result
-    StepNeed uid -> StepNeed uid
-    _ -> fmap (`PAndThen` right) leftStep
-
-pThenEdgeReached :: EdgeTrigger -> IntentProgram d -> IntentStepResult d -> Bool
-pThenEdgeReached trigger = isPhaseReached (triggerPhase trigger)
-
 triggerPhase :: EdgeTrigger -> IntentPhase
 triggerPhase AfterIssue = PhaseIssued
 triggerPhase AfterSpawn = PhaseSpawned
 triggerPhase AfterComplete = PhaseCompleted
 
-isPhaseReached :: IntentPhase -> IntentProgram d -> IntentStepResult d -> Bool
-isPhaseReached PhaseIssued program _ =
+isPhaseReached :: IntentPhase -> IntentProgram d -> Bool
+isPhaseReached PhaseIssued program =
   case program of
     PBuildStructure _ (BSIssued _ _ _ _) -> True
     PBuildStructure _ (BSAccepted _ _ _ _) -> True
     PBuildStructure _ BSMonitoring{} -> True
     PTrainUnit _ (TUGathering _) -> True
     _ -> False
-isPhaseReached PhaseSpawned program result =
-  case result of
-    StepStarted _ _ -> True
-    _ ->
-      case program of
-        PBuildStructure _ BSMonitoring{} -> True
-        _ -> False
-isPhaseReached PhaseCompleted _ result =
-  case result of
-    StepDone IntentCompleted _ _ -> True
+isPhaseReached PhaseSpawned program =
+  case program of
+    PBuildStructure _ BSMonitoring{} -> True
     _ -> False
+isPhaseReached PhaseCompleted _ = False
 
-pThenStep ::
+tickWorkflow ::
   (HasObs d, HasGrid d, HasReservedCost d) =>
-  EdgeTrigger ->
   IntentId ->
-  IntentProgram d ->
-  IntentProgram d ->
-  StepMonad d (IntentStepResult d)
-pThenStep trigger iid left right =
-  do
-    leftResult <- tickProgram Nothing iid left
-    case leftResult of
-      StepNeed uid -> stepNeedResult uid
-      StepDone IntentFailed nextLeft _ ->
-        stepDoneResult (PThen trigger nextLeft right) IntentFailed Nothing
-      StepDone IntentCompleted _ _ -> tickProgram Nothing iid right
-      _ -> do
-        let nextLeft =
-              case leftResult of
-                StepBlock program -> program
-                StepContinue program -> program
-                StepStarted _ program -> program
-                StepDone status program hint -> program
-                StepNeed _ -> left
-        if pThenEdgeReached trigger nextLeft leftResult
-          then do
-            rightResult <- tickProgram Nothing iid right
-            pThenRunningStepResult trigger (BranchRunning nextLeft) right rightResult
-          else case leftResult of
-            StepBlock _ -> stepBlockResult (PThen trigger nextLeft right)
-            StepContinue _ -> stepContinueResult (PThen trigger nextLeft right)
-            StepStarted pos _ -> pure (StepStarted pos (PThen trigger nextLeft right))
-            StepDone status program hint -> stepDoneResult (PThen trigger program right) status hint
-            StepNeed uid -> stepNeedResult uid
-
-pThenRunningStepResult ::
-  EdgeTrigger ->
-  IntentBranch d ->
-  IntentProgram d ->
-  IntentStepResult d ->
-  StepMonad d (IntentStepResult d)
-pThenRunningStepResult trigger left right rightResult =
-  case rightResult of
-    StepNeed uid -> stepNeedResult uid
-    StepDone IntentFailed nextRight _ ->
-      stepDoneResult (PThenRunning trigger left (BranchRunning nextRight)) IntentFailed Nothing
-    StepDone IntentCompleted _ _ ->
-      stepBlockResult (PThenRunning trigger left BranchFinished)
-    StepBlock nextRight ->
-      stepBlockResult (PThenRunning trigger left (BranchRunning nextRight))
-    StepContinue nextRight ->
-      stepContinueResult (PThenRunning trigger left (BranchRunning nextRight))
-    StepStarted pos nextRight ->
-      pure (StepStarted pos (PThenRunning trigger left (BranchRunning nextRight)))
-
-pThenRunningStep ::
-  (HasObs d, HasGrid d, HasReservedCost d) =>
-  EdgeTrigger ->
-  IntentId ->
-  IntentBranch d ->
-  IntentBranch d ->
-  StepMonad d (IntentStepResult d)
-pThenRunningStep trigger iid left right = do
-  leftResult <- tickBranch left
-  rightResult <- tickBranch right
-
-  let leftNeed = branchNeed leftResult
-      rightNeed = branchNeed rightResult
-      nextLeft = advanceBranch left leftResult
-      nextRight = advanceBranch right rightResult
-      leftFailed = branchFailed leftResult
-      rightFailed = branchFailed rightResult
-      blocked = branchBlocked leftResult || branchBlocked rightResult
-  case (leftNeed, rightNeed) of
-    (Just uid, _) -> stepNeedResult uid
-    (_, Just uid) -> stepNeedResult uid
-    (Nothing, Nothing) ->
-      if leftFailed || rightFailed
-        then
-          stepDoneResult (PThenRunning trigger nextLeft nextRight) IntentFailed Nothing
-        else case (nextLeft, nextRight) of
-          (BranchFinished, BranchFinished) ->
-            stepDoneResult (PThenRunning trigger BranchFinished BranchFinished) IntentCompleted Nothing
-          _ ->
-            let next = PThenRunning trigger nextLeft nextRight
-             in if blocked then stepBlockResult next else stepContinueResult next
+  [WorkflowNode d] ->
+  StepMonad d (WorkflowStepResult d)
+tickWorkflow iid nodes = do
+  (nodes', need, failed, blocked) <-
+    foldM tickNode (nodes, Nothing, False, False) (map workflowNodeRef nodes)
+  let next = PWorkflow nodes'
+  if failed
+    then stepDoneResult next IntentFailed Nothing
+    else case need of
+      Just uid -> stepDoneResult next (IntentNeedsPrerequisite uid) Nothing
+      Nothing
+        | all ((== NodeCompleted) . workflowNodeStatus) nodes' ->
+            stepDoneResult next IntentCompleted Nothing
+        | blocked -> stepBlockResult next
+        | otherwise -> stepContinueResult next
  where
-  tickBranch BranchFinished = pure Nothing
-  tickBranch (BranchRunning program) = Just <$> tickProgram Nothing iid program
+  tickNode (currentNodes, need, failed, blocked) ref
+    | failed || isJust need = pure (currentNodes, need, failed, blocked)
+    | otherwise =
+        case find ((== ref) . workflowNodeRef) currentNodes of
+          Nothing -> pure (currentNodes, need, True, blocked)
+          Just node ->
+            case workflowNodeStatus node of
+              NodeCompleted -> pure (currentNodes, need, False, blocked)
+              NodeFailed -> pure (currentNodes, need, True, blocked)
+              NodePending
+                | not (dependenciesReached currentNodes node) ->
+                    pure (currentNodes, need, False, True)
+                | otherwise -> tickNodeProgram currentNodes node need failed blocked
+              NodeActive -> tickNodeProgram currentNodes node need failed blocked
 
-  branchNeed Nothing = Nothing
-  branchNeed (Just (StepNeed uid)) = Just uid
-  branchNeed _ = Nothing
+  tickNodeProgram currentNodes node need failed blocked = do
+    let anchor = workflowNodeAnchor node >>= \ref -> find (matchesRef ref) currentNodes
+        anchorPosition = anchor >>= nodePosition . workflowNodeProgram
+    case (workflowNodeAnchor node, anchorPosition) of
+      (Just _, Nothing) -> pure (currentNodes, need, failed, True)
+      _ -> do
+        result <- tickProgram anchorPosition iid (workflowNodeProgram node)
+        case result of
+          StepDone IntentCompleted program _ -> cleanupIntent program
+          _ -> pure ()
+        let (program', status', nextNeed, nodeBlocked, nodeFailed) =
+              case result of
+                StepBlock program -> (program, NodeActive, need, True, failed)
+                StepContinue program -> (program, NodeActive, need, blocked, failed)
+                StepStarted _ program -> (program, NodeActive, need, blocked, failed)
+                StepDone IntentCompleted program _ -> (program, NodeCompleted, need, blocked, failed)
+                StepDone IntentFailed program _ -> (program, NodeFailed, need, blocked, True)
+                StepDone (IntentNeedsPrerequisite uid) program _ ->
+                  (program, NodeActive, Just uid, True, failed)
+                StepNeed uid -> (workflowNodeProgram node, NodeActive, Just uid, True, failed)
+        let updated =
+              node
+                { workflowNodeProgram = program'
+                , workflowNodeStatus = status'
+                }
+            updatedNodes =
+              map
+                (\n -> if workflowNodeRef n == workflowNodeRef node then updated else n)
+                currentNodes
+        pure (updatedNodes, nextNeed, nodeFailed, nodeBlocked)
 
-  branchFailed (Just (StepDone IntentFailed _ _)) = True
-  branchFailed _ = False
+  matchesRef ref node = workflowNodeRef node == ref
 
-  branchBlocked (Just (StepBlock _)) = True
-  branchBlocked _ = False
+dependenciesReached :: [WorkflowNode d] -> WorkflowNode d -> Bool
+dependenciesReached nodes node =
+  all dependencyReached (workflowNodeDependencies node)
+ where
+  dependencyReached (ref, trigger) =
+    case find ((== ref) . workflowNodeRef) nodes of
+      Nothing -> False
+      Just parent ->
+        case trigger of
+          AfterComplete -> workflowNodeStatus parent == NodeCompleted
+          AfterSpawn ->
+            workflowNodeStatus parent == NodeCompleted
+              || isPhaseReached (triggerPhase trigger) (workflowNodeProgram parent)
+          AfterIssue ->
+            workflowNodeStatus parent == NodeCompleted
+              || isPhaseReached (triggerPhase trigger) (workflowNodeProgram parent)
 
-  advanceBranch BranchFinished _ = BranchFinished
-  advanceBranch (BranchRunning _) Nothing = BranchFinished
-  advanceBranch _ (Just (StepDone IntentCompleted _ _)) = BranchFinished
-  advanceBranch _ (Just (StepBlock next)) = BranchRunning next
-  advanceBranch _ (Just (StepContinue next)) = BranchRunning next
-  advanceBranch _ (Just (StepStarted _ next)) = BranchRunning next
-  advanceBranch _ (Just (StepDone _ next _)) = BranchRunning next
-  advanceBranch active (Just (StepNeed _)) = active
-
--- processActionErrorFeedback ::
---     (HasObs d, HasBuildIntents d, HasReservedCost d, HasGrid d) =>
---     StepMonad d IntentOutcomeStore
--- processActionErrorFeedback = do
---     frame <- (^. #gameLoop) <$> agentObs
---     ds <- agentGet
---     let errors = ds ^. pendingActionErrorsL
---         issued = ds ^. issuedCommandsL
---         matchedIntentIds = catMaybes (map (matchIntentFromError issued) errors)
---         prunedIssued = filter (not . tooOld frame) issued
---
---     agentModify (pendingActionErrorsL .~ [])
---     agentModify (issuedCommandsL .~ prunedIssued)
---
---     Map.fromList . catMaybes <$> mapM failIntentById matchedIntentIds
---   where
---     tooOld current ic = current >= icFrame ic && current - icFrame ic > feedbackRetentionFrames
---
---     failIntentById iid = do
---         current <- lookupIntent iid
---         case current of
---             Nothing -> pure Nothing
---             Just runtime -> do
---                 traceM ("[feedback] action error for " ++ show iid ++ ", failing intent")
---                 cleanupIntent (intentProgram runtime)
---                 removeIntent iid
---                 pure $ Just (iid, IntentFailed)
+nodePosition :: IntentProgram d -> Maybe TilePos
+nodePosition (PBuildStructure _ phase) =
+  case phase of
+    BSMove _ _ target _ -> Just (tilePos target)
+    BSIssued _ _ target _ -> Just (tilePos target)
+    BSAccepted _ target _ _ -> Just (tilePos target)
+    BSMonitoring _ target -> Just (tilePos target)
+    _ -> Nothing
+nodePosition _ = Nothing
 
 findProducerTag :: (HasObs d) => UnitTypeId -> StepMonad d (Maybe UnitTag)
 findProducerTag producerType = do
@@ -501,7 +496,7 @@ traceBuilderOrders iid phase =
             ||+ "] builder="
             +|| builder
             ||+ " orders="
-            +|| build (formatUnitOrders unit)
+            +|| Fmt.build (formatUnitOrders unit)
 
 targetInProgress :: (HasObs d) => Target -> UnitTypeId -> StepMonad d Bool
 targetInProgress target uid = do
@@ -570,9 +565,10 @@ tickBuildPhase ::
   (HasObs d, HasGrid d, HasReservedCost d) =>
   IntentId ->
   UnitTypeId ->
+  Maybe TilePos ->
   BuildStructurePhase ->
   StepMonad d BuildPhaseStepResult
-tickBuildPhase iid uid currentPhase =
+tickBuildPhase iid uid placementAnchor currentPhase =
   let goNextFrame = stepBlockResult
       goNextTick = stepContinueResult
       retryNextFrame = goNextFrame currentPhase
@@ -595,7 +591,11 @@ tickBuildPhase iid uid currentPhase =
           case mbBuilder of
             Nothing -> retryNextFrame
             Just builder -> do
-              placement <- findPlacementTarget uid
+              placement <-
+                maybe
+                  (findPlacementTarget uid)
+                  (findPlacementTargetNear uid)
+                  placementAnchor
               expectingPylonSupport <- expectingPylons
               case placement of
                 Nothing ->
@@ -674,10 +674,11 @@ tickBuildStructure ::
   (HasObs d, HasGrid d, HasReservedCost d) =>
   IntentId ->
   UnitTypeId ->
+  Maybe TilePos ->
   BuildStructurePhase ->
   StepMonad d (IntentStepResult d)
-tickBuildStructure iid uid phase =
-  fmap (fmap (PBuildStructure uid)) (tickBuildPhase iid uid phase)
+tickBuildStructure iid uid anchor phase =
+  fmap (fmap (PBuildStructure uid)) (tickBuildPhase iid uid anchor phase)
 
 tickTrainUnit ::
   (HasObs d, HasReservedCost d) =>
@@ -729,11 +730,9 @@ tickProgram ::
   IntentId ->
   IntentProgram d ->
   StepMonad d (IntentStepResult d)
-tickProgram _ iid (PBuildStructure uid phase) = tickBuildStructure iid uid phase
+tickProgram anchor iid (PBuildStructure uid phase) = tickBuildStructure iid uid anchor phase
 tickProgram _ iid (PTrainUnit uid phase) = tickTrainUnit iid uid phase
-tickProgram hint iid (PAndThen left right) = andThenStep right <$> tickProgram hint iid left
-tickProgram _ iid (PThen trigger left right) = pThenStep trigger iid left right
-tickProgram _ iid (PThenRunning trigger left right) = pThenRunningStep trigger iid left right
+tickProgram _ iid (PWorkflow nodes) = tickWorkflow iid nodes
 
 runIntent ::
   (HasObs d, HasGrid d, HasReservedCost d) =>
@@ -762,9 +761,7 @@ intentTick rt = do
   case intentProgram rt of
     PBuildStructure _ phase -> traceBuilderOrders (intentId rt) phase
     PTrainUnit _ _ -> pure ()
-    PAndThen _ _ -> pure ()
-    PThen _ _ _ -> pure ()
-    PThenRunning _ _ _ -> pure ()
+    PWorkflow _ -> pure ()
   tickProgram Nothing (intentId rt) (intentProgram rt)
 
 spawnIntentUnique :: (HasBuildIntents d, HasObs d) => IntentId -> IntentProgram d -> StepMonad d ()

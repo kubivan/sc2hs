@@ -47,7 +47,7 @@ import Utils
 import Conduit (filterC, mapC, (.|))
 import Data.Foldable (minimumBy)
 import Data.Foldable.Extra (asum)
-import Data.List (find)
+import Data.List (find, sortBy)
 import Data.Maybe (listToMaybe)
 import Data.Ord (comparing)
 import Data.Set qualified as Set
@@ -117,17 +117,25 @@ findPlacementPos _ obs _ grid gridHeight uid = go pylons
         .| mapTilePosC
 
 findFreeGeyser :: Observation -> Maybe Unit
-findFreeGeyser obs = listToMaybe freeGeysers
+findFreeGeyser = listToMaybe . freeGeysers
+
+findFreeGeyserNear :: Observation -> TilePos -> Maybe Unit
+findFreeGeyserNear obs origin =
+  listToMaybe
+    . sortBy (comparing (distSquaredI origin))
+    . filter (\geyser -> distSquaredI origin geyser <= 100)
+    $ freeGeysers obs
+
+freeGeysers :: Observation -> [Unit]
+freeGeysers obs = runC $
+  obsUnitsC obs
+    .| filterC isGeyser
+    .| filterC (\u -> tilePos (u ^. #pos) `Set.notMember` assimilatorPositions)
+    .| filterC
+      (\ug -> not (null nexuses) && 100 >= distSquaredI ug (minimumBy (comparing (distSquaredI ug)) nexuses))
  where
   assimilatorPositions = Set.fromList $ runC $ unitsSelf obs .| unitTypeC ProtossAssimilator .| mapTilePosC
   nexuses = runC $ unitsSelf obs .| unitTypeC ProtossNexus .| mapTilePosC
-  freeGeysers =
-    runC $
-      obsUnitsC obs
-        .| filterC isGeyser
-        .| filterC (\u -> not (tilePos (u ^. #pos) `Set.member` assimilatorPositions)) -- not occupied
-        .| filterC
-          (\ug -> 100 >= distSquaredI ug (minimumBy (comparing (distSquaredI ug)) nexuses))
 
 findPlacementTarget :: (HasObs d, HasGrid d) => UnitTypeId -> StepMonad d (Maybe Target)
 findPlacementTarget uid = do
@@ -138,6 +146,24 @@ findPlacementTarget uid = do
     if uid == ProtossAssimilator
       then TargetUnit <$> findFreeGeyser obs
       else TargetPos <$> findPlacementPos si obs (expandsPos si) grid (heightMap si) uid
+
+findPlacementTargetNear ::
+  (HasObs d, HasGrid d) => UnitTypeId -> TilePos -> StepMonad d (Maybe Target)
+findPlacementTargetNear uid origin
+  | uid == ProtossAssimilator = do
+      obs <- agentObs
+      pure $ TargetUnit <$> findFreeGeyserNear obs origin
+  | otherwise = do
+      grid <- agentGrid
+      si <- agentStatic
+      pure $
+        TargetPos
+          <$> findPlacementPointInRadius
+            grid
+            (heightMap si)
+            (getFootprint uid)
+            origin
+            pylonRadius
 
 -- ##################################### UNIT UTILS #####################################################################
 

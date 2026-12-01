@@ -89,7 +89,8 @@ import Data.Maybe (fromJust, isJust, isNothing, listToMaybe, mapMaybe, maybeToLi
 import Data.Set qualified as Set
 import Data.Word (Word32)
 import Debug.Trace (trace, traceM)
-import Fmt (build, fmt, (+||), (||+))
+import Fmt (fmt, (+||), (||+))
+import Fmt qualified
 import Lens.Micro ((^.))
 import Lens.Micro.Extras (view)
 import Proto.S2clientprotocol.Error qualified as E
@@ -624,11 +625,11 @@ formatActionError err =
       ||+ ", abilityId="
       +|| rawAbility
       ||+ " ("
-      +|| build abilityName
+      +|| Fmt.build abilityName
       ||+ "), result="
       +|| fromEnum rawResult
       ||+ " ("
-      +|| build resultName
+      +|| Fmt.build resultName
       ||+ ")}"
  where
   rawTag = err ^. #unitTag
@@ -817,13 +818,14 @@ agentStepPhase Opening =
         --   , ProtossAssimilator
         --   ]
         opening =
-          Just $
-            intentBuildStructure ProtossPylon
-              `afterSpawn` intentBuildStructure ProtossAssimilator
-              `afterComplete` intentBuildStructure ProtossGateway
-              `afterSpawn` intentBuildStructure ProtossAssimilator
-              `afterSpawn` intentBuildStructure ProtossCyberneticsCore
-              `afterSpawn` intentBuildStructure ProtossNexus
+          Just $ workflow $ do
+            startPylon <- build ProtossPylon
+            _ <- afterSpawn startPylon (build ProtossAssimilator)
+            gateway <- afterComplete startPylon (build ProtossGateway)
+            _ <- afterSpawn gateway (build ProtossAssimilator)
+            core <- afterComplete gateway (build ProtossCyberneticsCore)
+            expansionNexus <- afterSpawn core (build ProtossNexus)
+            afterSpawn expansionNexus (buildNear expansionNexus ProtossPylon)
     -- expandBuild =
     --   [ ProtossNexus
     --   , ProtossRoboticsFacility

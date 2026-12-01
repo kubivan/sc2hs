@@ -7,7 +7,14 @@ import Data.HashMap.Strict qualified as HashMap
 import Intent
 import Observation (Cost (Cost))
 import SC2.Grid (gridFromLines)
-import SC2.Ids.UnitTypeId (UnitTypeId (ProtossAssimilator, ProtossGateway, ProtossProbe, ProtossPylon))
+import SC2.Ids.UnitTypeId
+  ( UnitTypeId
+      ( ProtossAssimilator
+      , ProtossGateway
+      , ProtossProbe
+      , ProtossPylon
+      )
+  )
 import SC2.Proto.Data (Alliance (Self))
 import Lens.Micro ((&), (.~))
 import StepMonad (runStepM)

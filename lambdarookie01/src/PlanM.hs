@@ -1,5 +1,6 @@
 module PlanM where
 
+import Control.Monad (foldM)
 import Data.Map qualified as Map
 import Debug.Trace (traceM)
 import Fmt (fmt, (+||), (||+))
@@ -12,8 +13,11 @@ type BuildOrder d = Maybe (IntentProgram d)
 
 boFromUnits :: [UnitTypeId] -> BuildOrder d
 boFromUnits [] = Nothing
-boFromUnits units =
-  Just (foldr1 andThen (map intentBuildStructure units))
+boFromUnits (first : rest) =
+  Just $ workflow $ do
+    firstNode <- build first
+    foldM (\previous uid -> afterComplete previous (build uid)) firstNode rest
+    pure ()
 
 buildOrderIntentId :: IntentId
 buildOrderIntentId = IntentId "build-order"
