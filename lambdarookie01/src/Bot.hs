@@ -118,7 +118,7 @@ deathBall :: [Tech]
 deathBall = [TechUnit ProtossStalker]
 
 stepTowardsTechGoal ::
-  (HasObs d, HasGrid d, HasBuildIntents d, HasReservedCost d) => [Tech] -> StepMonad d ()
+  (HasObs d, HasGrid d, HasBuildIntents d) => [Tech] -> StepMonad d ()
 stepTowardsTechGoal goal = do
   (si, abilities) <- agentAsk
 
@@ -193,7 +193,7 @@ unitsData raw =
       .| mapC (\a -> (toEnum' $ a ^. #unitId, a))
       .| sinkList
 
-canAffordCopies :: (HasObs d, HasReservedCost d) => UnitTypeId -> Int -> StepMonad d Bool
+canAffordCopies :: (HasObs d, HasBuildIntents d) => UnitTypeId -> Int -> StepMonad d Bool
 canAffordCopies uid count = do
   obs <- agentObs
   reserved <- agentGetReservedCost
@@ -202,7 +202,7 @@ canAffordCopies uid count = do
   pure $ obsResources obs + reserved >= totalCost
 
 issueSelfCommandReserveAware ::
-  (HasObs d, HasReservedCost d) => AbilityId -> [Units.Unit] -> StepMonad d ()
+  (HasObs d, HasBuildIntents d) => AbilityId -> [Units.Unit] -> StepMonad d ()
 issueSelfCommandReserveAware _ [] = pure ()
 issueSelfCommandReserveAware ability executors = do
   si <- agentStatic
@@ -212,7 +212,7 @@ issueSelfCommandReserveAware ability executors = do
       when canAfford $ command [SelfCommand ability executors]
     Nothing -> command [SelfCommand ability executors]
 
-trainProbes :: (HasObs d, HasReservedCost d) => StepMonad d ()
+trainProbes :: (HasObs d, HasBuildIntents d) => StepMonad d ()
 trainProbes = do
   obs <- agentObs
   let units = unitsSelf obs
@@ -230,6 +230,13 @@ trainProbes = do
   when (optimalCount - probeCount > 0) $ issueSelfCommandReserveAware NEXUSTRAINPROBE nexuses
 
 -- `Utils.dbg` ("trainProbes: optCount" ++ show optimalCount ++ " probes: " ++ show probeCount )
+
+intentExpandFull :: IntentProgram d
+intentExpandFull = workflow $ do
+  nexus <- build ProtossNexus
+  pylon <- afterSpawn nexus (buildNear nexus ProtossPylon)
+  assimilator <- afterSpawn pylon (buildNear pylon ProtossAssimilator)
+  afterComplete assimilator (buildNear pylon ProtossAssimilator)
 
 tryExpand :: (HasObs d, HasBuildIntents d) => StepMonad d ()
 tryExpand = do
@@ -353,7 +360,7 @@ reassignIdleProbes = do
             | idle <- idleWorkers
             ]
 
-buildPylons :: (HasObs d, HasGrid d, HasBuildIntents d, HasReservedCost d) => StepMonad d ()
+buildPylons :: (HasObs d, HasGrid d, HasBuildIntents d) => StepMonad d ()
 buildPylons = do
   obs <- agentObs
   buildOrderActive <- intentExists buildOrderIntentId
@@ -848,7 +855,7 @@ agentStepPhase (BuildOrderExecutor buildOrder obsPrev abilitiesPrev) =
     obs <- agentObs
     abilities <- agentAbilities
     buildPylons
-    outcomes <- intentEngine
+    outcomes <- runTasks
     buildOrder' <- runBO outcomes buildOrder
     boIntentActive <- hasActiveBoIntent
     unless boIntentActive trainProbes
@@ -872,7 +879,7 @@ agentStepPhase (BuildArmyAndWin obsPrev deathBall) =
     tryExpand
     agentArmyControl
     stepTowardsTechGoal deathBall
-    outcomes <- intentEngine
+    outcomes <- runTasks
     -- when (unitsChanged obs obsPrev) $ do
     --  agentPut (obs, gridUpdate obs (gridFromImage $ gameInfo si ^. (#startRaw . #placementGrid))) -- >> command [Chat $ pack "grid updated"]
 

@@ -34,9 +34,6 @@ module StepMonad
   , debugText
   , debugTexts
   , command
-  , HasReservedCost (..)
-  , agentGetReservedCost
-  , agentModifyReservedCost
   )
 where
 
@@ -46,7 +43,6 @@ import Observation
 import SC2.Grid.Algo (Region, RegionGraph, RegionId)
 import SC2.Grid.Core (Grid)
 import SC2.Proto.Data (PlayerInfo, Point, ResponseGameInfo)
-import SC2.Spatial
 import SC2.TechTree
 import SC2.TilePos (TilePos)
 import UnitAbilities
@@ -127,15 +123,6 @@ class HasObs s where
 
 class HasGrid s where
   gridL :: Lens' s Grid
-
-class HasReservedCost d where
-  reservedCostL :: Lens' d Cost
-
-agentGetReservedCost :: (HasReservedCost d) => StepMonad d Cost
-agentGetReservedCost = agentGet <&> (^. reservedCostL)
-
-agentModifyReservedCost :: (HasReservedCost d) => (Cost -> Cost) -> StepMonad d ()
-agentModifyReservedCost f = agentModify (reservedCostL %~ f)
 
 agentAsk :: StepMonad dyn (StaticInfo, UnitAbilities)
 agentAsk = lift $ lift ask

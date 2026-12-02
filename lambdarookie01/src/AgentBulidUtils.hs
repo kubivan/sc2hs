@@ -30,7 +30,7 @@ import SC2.Spatial
 import SC2.TechTree
 import SC2.TilePos
 import StepMonad
-import StepMonadUtils (agentCanAfford, unitCost)
+import StepMonadUtils (unitCost)
 import Units
   ( Unit
   , UnitOrder
@@ -127,12 +127,14 @@ findFreeGeyserNear obs origin =
     $ freeGeysers obs
 
 freeGeysers :: Observation -> [Unit]
-freeGeysers obs = runC $
-  obsUnitsC obs
-    .| filterC isGeyser
-    .| filterC (\u -> tilePos (u ^. #pos) `Set.notMember` assimilatorPositions)
-    .| filterC
-      (\ug -> not (null nexuses) && 100 >= distSquaredI ug (minimumBy (comparing (distSquaredI ug)) nexuses))
+freeGeysers obs =
+  runC $
+    obsUnitsC obs
+      .| filterC isGeyser
+      .| filterC (\u -> tilePos (u ^. #pos) `Set.notMember` assimilatorPositions)
+      .| filterC
+        ( \ug -> not (null nexuses) && 100 >= distSquaredI ug (minimumBy (comparing (distSquaredI ug)) nexuses)
+        )
  where
   assimilatorPositions = Set.fromList $ runC $ unitsSelf obs .| unitTypeC ProtossAssimilator .| mapTilePosC
   nexuses = runC $ unitsSelf obs .| unitTypeC ProtossNexus .| mapTilePosC

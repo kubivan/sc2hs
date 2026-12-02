@@ -12,9 +12,7 @@ module StepMonadUtils
   , withStaticObsAbilities
   , unitCost
   , agentUnitCost
-  , agentCanAfford
   , agentCanAffordNow
-  , agentCanAffordWith
   , abilityAvailableForUnit
   , findPlacementPointInRadiusSM
   , addMarkSM
@@ -28,7 +26,6 @@ module StepMonadUtils
 where
 
 import Actions (Action, DebugCommand (..), Line, getCmd, getExecutors)
-import Agent
 import Footprint
 import Observation
 import SC2.Grid
@@ -92,16 +89,6 @@ agentUnitCost :: UnitTypeId -> StepMonad d Cost
 agentUnitCost uid = do
   si <- agentStatic
   pure $ unitCost (unitTraits si) uid
-
-agentCanAffordWith :: (HasObs d, HasReservedCost d) => Cost -> UnitTypeId -> StepMonad d Bool
-agentCanAffordWith localReserved uid = do
-  obs <- agentObs
-  reserved <- agentGetReservedCost
-  cost <- agentUnitCost uid
-  pure $ obsResources obs + reserved + localReserved >= cost
-
-agentCanAfford :: (HasObs d, HasReservedCost d) => UnitTypeId -> StepMonad d Bool
-agentCanAfford = agentCanAffordWith (Cost 0 0)
 
 agentCanAffordNow :: (HasObs d) => UnitTypeId -> StepMonad d Bool
 agentCanAffordNow uid = do

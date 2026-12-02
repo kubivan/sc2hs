@@ -8,7 +8,7 @@ import Army.Class (HasArmy, getUnitMap)
 import ArmyHeatMap
 import Data.Functor ((<&>))
 import Data.HashMap.Strict qualified as HashMap
-import Intent (HasBuildIntents (..), IntentStore, IssuedCommand, PendingActionError)
+import Intent
 import Istar
 import Lens.Micro ((%~), (^.))
 import Observation
@@ -39,11 +39,9 @@ instance HasObs BotDynamicState where
 instance HasGrid BotDynamicState where
   gridL f s = f (dsGrid s) <&> \g -> s{dsGrid = g}
 
-instance HasReservedCost BotDynamicState where
-  reservedCostL f s = f (dsReservedCost s) <&> \c -> s{dsReservedCost = c}
-
 instance HasBuildIntents BotDynamicState where
   buildIntentsL f s = f (dsIntents s) <&> \intents -> s{dsIntents = intents}
+  reservedCostL f s = f (dsReservedCost s) <&> \c -> s{dsReservedCost = c}
 
 instance HasArmy BotDynamicState where
   getUnitMap bds = armyUnits $ dsArmy bds

@@ -23,7 +23,7 @@ buildOrderIntentId :: IntentId
 buildOrderIntentId = IntentId "build-order"
 
 runBO ::
-  (HasObs d, HasGrid d, HasBuildIntents d, HasReservedCost d) =>
+  (HasObs d, HasGrid d, HasBuildIntents d) =>
   IntentOutcomeStore -> BuildOrder d -> StepMonad d (BuildOrder d)
 runBO _ Nothing = pure Nothing
 runBO outcomes (Just program) = do

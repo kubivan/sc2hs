@@ -1,6 +1,28 @@
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
 
-module Intent where
+module Intent
+  ( IntentOutcomeStore
+  , IntentStore
+  , HasBuildIntents (..)
+  , runTasks
+  , IntentProgram (..)
+  , IntentId (..)
+  , workflow
+  , build
+  , buildNear
+  , afterIssue
+  , afterSpawn
+  , afterComplete
+  , intentBuildStructure
+  , intentTrainUnit
+  , agentGetReservedCost
+  -- PlanM(TODO: merge with new module and remove)
+  , intentExists
+  , IntentStatus (..)
+  , spawnIntent
+  , spawnIntentUnique
+  , PendingActionError (..) -- TODO: fix or remove
+  ) where
 
 import Actions (Action (PointCommand, SelfCommand, UnitCommand), UnitTag)
 import AgentBulidUtils
@@ -48,7 +70,7 @@ import SC2.Spatial
 import SC2.TechTree (abilityExecutor, unitToAbility)
 import SC2.TilePos
 import StepMonad
-import StepMonadUtils (abilityAvailableForUnit, agentCanAfford, agentCanAffordWith, agentUnitCost)
+import StepMonadUtils (abilityAvailableForUnit, agentUnitCost)
 import Target (Target (..))
 import Units (Unit, isGeyser, mapTilePosC, runC, toEnum', unitOrders, unitTypeC)
 
@@ -165,10 +187,6 @@ data IntentRuntime d = IntentRuntime
   , intentStartedFrame :: Word32
   }
 
-data IntentsRuntime d = IntentsRuntime
-  { isrRunninIntents :: [IntentRuntime d]
-  }
-
 advanceRuntime :: IntentProgram d -> IntentRuntime d -> IntentRuntime d
 advanceRuntime nextProgram runtime = runtime{intentProgram = nextProgram}
 
@@ -177,6 +195,23 @@ type IntentOutcomeStore = Map IntentId IntentStatus
 
 class HasBuildIntents d where
   buildIntentsL :: Lens' d (IntentStore d)
+  reservedCostL :: Lens' d Cost
+
+agentCanAffordWith :: (HasObs d, HasBuildIntents d) => Cost -> UnitTypeId -> StepMonad d Bool
+agentCanAffordWith localReserved uid = do
+  obs <- agentObs
+  reserved <- agentGetReservedCost
+  cost <- agentUnitCost uid
+  pure $ obsResources obs + reserved + localReserved >= cost
+
+agentCanAfford :: (HasObs d, HasBuildIntents d) => UnitTypeId -> StepMonad d Bool
+agentCanAfford = agentCanAffordWith (Cost 0 0)
+
+agentGetReservedCost :: (HasBuildIntents d) => StepMonad d Cost
+agentGetReservedCost = agentGet <&> (^. reservedCostL)
+
+agentModifyReservedCost :: (HasBuildIntents d) => (Cost -> Cost) -> StepMonad d ()
+agentModifyReservedCost f = agentModify (reservedCostL %~ f)
 
 buildStartTimeoutFrames :: Word32
 buildStartTimeoutFrames = 16 * 20
@@ -260,13 +295,6 @@ startAfter trigger parent action = do
     )
   pure child
 
-intentExpandFull :: IntentProgram d
-intentExpandFull = workflow $ do
-  nexus <- build ProtossNexus
-  pylon <- afterSpawn nexus (buildNear nexus ProtossPylon)
-  assimilator <- afterSpawn pylon (buildNear pylon ProtossAssimilator)
-  afterComplete assimilator (buildNear pylon ProtossAssimilator)
-
 matchIntentFromError :: [IssuedCommand] -> PendingActionError -> Maybe IntentId
 matchIntentFromError issued err =
   icIntentId <$> find (isMatch err) (reverse issued)
@@ -278,7 +306,7 @@ releaseLandTarget uid (TargetPos pos) =
   agentModifyGrid (\grid -> removeMark grid (getFootprint uid) pos)
 releaseLandTarget _ (TargetUnit _) = pure ()
 
-cleanupIntent :: (HasGrid d, HasReservedCost d) => IntentProgram d -> StepMonad d ()
+cleanupIntent :: (HasGrid d, HasBuildIntents d) => IntentProgram d -> StepMonad d ()
 cleanupIntent (PBuildStructure uid phase) =
   case phase of
     BSReserving -> pure ()
@@ -340,7 +368,7 @@ isPhaseReached PhaseSpawned program =
 isPhaseReached PhaseCompleted _ = False
 
 tickWorkflow ::
-  (HasObs d, HasGrid d, HasReservedCost d) =>
+  (HasObs d, HasGrid d, HasBuildIntents d) =>
   IntentId ->
   [WorkflowNode d] ->
   StepMonad d (WorkflowStepResult d)
@@ -562,7 +590,7 @@ liftLeafStepResult ::
 liftLeafStepResult wrap outer = fmap (wrap outer)
 
 tickBuildPhase ::
-  (HasObs d, HasGrid d, HasReservedCost d) =>
+  (HasObs d, HasGrid d, HasBuildIntents d) =>
   IntentId ->
   UnitTypeId ->
   Maybe TilePos ->
@@ -671,7 +699,7 @@ tickBuildPhase iid uid placementAnchor currentPhase =
             _ -> retryNextFrame
 
 tickBuildStructure ::
-  (HasObs d, HasGrid d, HasReservedCost d) =>
+  (HasObs d, HasGrid d, HasBuildIntents d) =>
   IntentId ->
   UnitTypeId ->
   Maybe TilePos ->
@@ -681,7 +709,7 @@ tickBuildStructure iid uid anchor phase =
   fmap (fmap (PBuildStructure uid)) (tickBuildPhase iid uid anchor phase)
 
 tickTrainUnit ::
-  (HasObs d, HasReservedCost d) =>
+  (HasObs d, HasBuildIntents d) =>
   IntentId ->
   UnitTypeId ->
   TrainUnitPhase ->
@@ -689,7 +717,7 @@ tickTrainUnit ::
 tickTrainUnit iid uid phase = liftTrainStepResult uid <$> tickTrainPhase iid uid phase
 
 tickTrainPhase ::
-  (HasObs d, HasReservedCost d) =>
+  (HasObs d, HasBuildIntents d) =>
   IntentId ->
   UnitTypeId ->
   TrainUnitPhase ->
@@ -725,7 +753,7 @@ tickTrainPhase _ uid currentPhase =
                   stepDoneResult currentPhase IntentCompleted Nothing
 
 tickProgram ::
-  (HasObs d, HasGrid d, HasReservedCost d) =>
+  (HasObs d, HasGrid d, HasBuildIntents d) =>
   Maybe TilePos ->
   IntentId ->
   IntentProgram d ->
@@ -735,7 +763,7 @@ tickProgram _ iid (PTrainUnit uid phase) = tickTrainUnit iid uid phase
 tickProgram _ iid (PWorkflow nodes) = tickWorkflow iid nodes
 
 runIntent ::
-  (HasObs d, HasGrid d, HasReservedCost d) =>
+  (HasObs d, HasGrid d, HasBuildIntents d) =>
   IntentRuntime d ->
   StepMonad d (IntentRuntime d, IntentStatus)
 runIntent = stepLoop maxIntentTransitionsPerFrame
@@ -753,7 +781,7 @@ runIntent = stepLoop maxIntentTransitionsPerFrame
       StepNeed uid -> pure (rt, IntentNeedsPrerequisite uid)
 
 intentTick ::
-  (HasObs d, HasGrid d, HasReservedCost d) =>
+  (HasObs d, HasGrid d, HasBuildIntents d) =>
   IntentRuntime d ->
   StepMonad d (IntentStepResult d)
 intentTick rt = do
@@ -770,10 +798,10 @@ spawnIntentUnique iid intent = do
   traceM . fmt $ "[spawnIntentUnique] is_active:" +|| active ||+ ""
   if active then pure () else spawnIntent iid intent
 
-intentEngine ::
-  (HasObs d, HasGrid d, HasBuildIntents d, HasReservedCost d) =>
+runTasks ::
+  (HasObs d, HasGrid d, HasBuildIntents d) =>
   StepMonad d IntentOutcomeStore
-intentEngine = do
+runTasks = do
   obs <- agentObs
   let frame = obs ^. #gameLoop
       resources = obsResources obs
@@ -841,7 +869,7 @@ removeIntent iid = do
   agentModify (buildIntentsL %~ Map.delete iid)
 
 stepIntent ::
-  (HasObs d, HasGrid d, HasBuildIntents d, HasReservedCost d) =>
+  (HasObs d, HasGrid d, HasBuildIntents d) =>
   IntentId ->
   StepMonad d IntentStatus
 stepIntent iid = do
