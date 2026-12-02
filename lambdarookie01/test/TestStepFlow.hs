@@ -2,8 +2,6 @@
 
 module TestStepFlow (stepFlowTests) where
 
-import Actions (Action (..))
-import Agent (StepPlan (..))
 import Bot (BotPhase (..), agentStepPhase, targetProducerCount)
 import BotDynamicState (BotDynamicState (..))
 import Data.HashMap.Strict qualified as HashMap
@@ -11,16 +9,13 @@ import Data.Map qualified as Map
 import Data.ProtoLens (defMessage)
 import Lens.Micro ((&), (.~))
 import Observation (Cost (..))
-import Intent
-import PlanM
+import Plan
 import ResourceFlow (CostRate (..))
 import SC2.Grid (gridFromLines)
-import SC2.Ids.AbilityId (AbilityId (NEXUSTRAINPROBE))
-import SC2.Ids.UnitTypeId (UnitTypeId (ProtossAssimilator, ProtossNexus, ProtossPylon))
+import SC2.Ids.UnitTypeId (UnitTypeId (ProtossAssimilator, ProtossNexus, ProtossProbe, ProtossPylon))
 import SC2.Proto.Data (Alliance (Self))
 import SC2.Proto.Data qualified as Proto
 import StepMonad (StaticInfo (..), runStepM)
-import StepMonadUtils (agentCanAfford, agentCanAffordWith)
 import Test.Hspec
 import TestFixtures (mkDynamicState, mkObservation, mkStaticInfo, mockUnit)
 import Units (fromEnum')
@@ -31,39 +26,45 @@ stepFlowTests = describe "Step flow (mocked)" $ do
     targetProducerCount (CostRate 150 60) (CostRate 100 50) 4 `shouldBe` 2
     targetProducerCount (CostRate 1000 1000) (CostRate 100 50) 4 `shouldBe` 4
 
-  it "Opening schedules probe training and transitions into BuildOrderExecutor" $ do
-    let grid = gridFromLines ["          ", "          ", "          "]
+  it "Opening schedules probe training in the shared graph" $ do
+    let grid = gridFromLines (replicate 32 (replicate 32 ' '))
         nexus = mockUnit 1 ProtossNexus Self (3, 3, 0)
         obs0 = mkObservation [nexus] 0
         ds0 = mkDynamicState obs0 grid
         staticInfo = mkStaticInfo grid
         abilities = HashMap.empty
-        (phase', StepPlan cmds _ _, _) = runStepM staticInfo abilities ds0 (agentStepPhase Opening)
+        (phase', _, ds') = runStepM staticInfo abilities ds0 (agentStepPhase Opening)
 
     phaseTag phase' `shouldBe` "BuildOrderExecutor"
-    cmds `shouldSatisfy` any isProbeTrain
+    Map.elems (pgNodes (dsPlanGraph ds'))
+      `shouldSatisfy` any
+        (\node -> case pnProgram node of TrainUnit ProtossProbe _ -> True; _ -> False)
+    case phase' of
+      BuildOrderExecutor rootRef _ _ ->
+        case Map.lookup rootRef (pgNodes (dsPlanGraph ds')) of
+          Just root -> case pnProgram root of
+            ProgramEmpty -> pure ()
+            _ -> expectationFailure "build-order root should have an empty program"
+          Nothing -> expectationFailure "build-order root should be installed in the graph"
+      _ -> expectationFailure "Opening should enter BuildOrderExecutor"
 
-  it "BuildOrderExecutor stores the opening as an edge-triggered intent chain" $ do
+  it "submits build-order tasks and their root into the shared graph" $ do
     let grid = gridFromLines ["          ", "          ", "          "]
         ds0 = mkDynamicState (mkObservation [] 0) grid
         opening =
-          Just $
-            pThen AfterSpawn
-              (intentBuildStructure ProtossPylon)
-              (intentBuildStructure ProtossAssimilator)
-        (opening', _, ds') =
-          runStepM (mkStaticInfo grid) HashMap.empty ds0 (runBO Map.empty opening)
+          composeBuildOrder $ do
+            pylon <- build ProtossPylon
+            afterSpawn pylon (build ProtossAssimilator)
+        (rootRef, _, ds') =
+          runStepM (mkStaticInfo grid) HashMap.empty ds0 (submitBuildOrder opening)
+        nodes = pgNodes (dsPlanGraph ds')
 
-    opening' `shouldSatisfy` maybe False (const True)
-    case Map.lookup buildOrderIntentId (dsIntents ds') of
-      Just runtime ->
-        case intentProgram runtime of
-          PThen AfterSpawn
-            (PBuildStructure ProtossPylon BSReserving)
-            (PBuildStructure ProtossAssimilator BSReserving) ->
-              pure ()
-          _ -> expectationFailure "build order should be stored as a chained intent"
-      Nothing -> expectationFailure "build-order intent should be spawned"
+    Map.keys nodes `shouldBe` [PlanNodeRef 0, PlanNodeRef 1, PlanNodeRef 2]
+    map pnDependencies (Map.elems nodes)
+      `shouldBe` [ [], [(PlanNodeRef 0, AfterSpawn)]
+                 , [(PlanNodeRef 0, AfterComplete), (PlanNodeRef 1, AfterComplete)]
+                 ]
+    rootRef `shouldBe` PlanNodeRef 2
 
   it "agentCanAfford applies global reserved penalty" $ do
     let grid = gridFromLines ["          "]
@@ -105,7 +106,3 @@ phaseTag :: BotPhase -> String
 phaseTag Opening = "Opening"
 phaseTag BuildOrderExecutor{} = "BuildOrderExecutor"
 phaseTag BuildArmyAndWin{} = "BuildArmyAndWin"
-
-isProbeTrain :: Action -> Bool
-isProbeTrain (SelfCommand ability _) = ability == NEXUSTRAINPROBE
-isProbeTrain _ = False

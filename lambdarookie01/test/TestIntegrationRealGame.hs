@@ -13,7 +13,13 @@ import Data.Function (on)
 import Data.HashMap.Strict qualified as HashMap
 import Data.List (find, groupBy, isInfixOf, sortOn)
 import Data.Map qualified as Map
-import Data.Maybe (catMaybes, isNothing)
+import Plan
+  ( PlanGraph (pgNodes)
+  , PlanNode (pnStatus)
+  , PlanNodeStatus (NodeActive, NodePending)
+  , submitBuildOrder
+  )
+import Data.Maybe (catMaybes)
 import Data.ProtoLens (defMessage)
 import Data.ProtoLens.Labels ()
 import Data.Sequence qualified as Seq
@@ -51,6 +57,7 @@ import System.Exit (ExitCode (..))
 import System.FilePath (takeDirectory, takeFileName)
 import System.Process (readProcessWithExitCode)
 import Test.Hspec
+import StepMonad (runStepM)
 import Units (MapClusters, Unit, dbscan, isGeyser, isMineral, runC, toEnum')
 
 integrationRealGameTests :: Spec
@@ -224,13 +231,11 @@ testBuildOrderCompletesBuildings conn = do
 
   injected <- case agent0 of
     EmptyBotAgent -> expectationFailure "agent unexpectedly became EmptyBotAgent" >> pure EmptyBotAgent
-    BotAgent _ staticInfo ds env ->
-      pure $
-        BotAgent
-          (BuildOrderExecutor (boFromUnits targetBuildOrder) obs abilityMap)
-          staticInfo
-          ds{dsObs = obs}
-          env
+    BotAgent _ staticInfo ds env -> do
+      let (rootRef, _, ds') =
+            runStepM staticInfo abilityMap (ds{dsObs = obs}) $
+              submitBuildOrder (boFromUnits targetBuildOrder)
+      pure $ BotAgent (BuildOrderExecutor rootRef obs abilityMap) staticInfo ds' env
 
   waitUntilBuildOrderComplete conn 8000 injected
 
@@ -360,17 +365,22 @@ waitUntilBuildOrderComplete conn maxTicks startAgent = go 0 startAgent Nothing
             let obs = dsObs ds
                 counts = countCompletedSelfBuildings obs
                 allBuildingsPresent = allRequiredPresent requiredCounts counts
-                activeIntentCount = Map.size (dsIntents ds)
-                intentsCompleted = activeIntentCount == 0
+                activePlanCount =
+                  length
+                    [ ()
+                    | node <- Map.elems (pgNodes (dsPlanGraph ds))
+                    , pnStatus node `elem` [NodePending, NodeActive]
+                    ]
+                intentsCompleted = activePlanCount == 0
                 queueCompleted =
                   case phase of
                     BuildArmyAndWin{} -> True
-                    BuildOrderExecutor bo _ _ -> isNothing bo
+                    BuildOrderExecutor{} -> False
                     Opening -> False
                 queueLens =
                   case phase of
-                    BuildOrderExecutor bo _ _ -> (maybe 0 (const 1) bo, activeIntentCount)
-                    _ -> (0, activeIntentCount)
+                    BuildOrderExecutor{} -> (1, activePlanCount)
+                    _ -> (0, activePlanCount)
                 status =
                   ( phaseName phase
                   , fst queueLens

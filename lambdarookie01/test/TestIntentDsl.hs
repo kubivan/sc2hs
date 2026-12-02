@@ -2,240 +2,114 @@
 
 module TestIntentDsl (intentDslTests) where
 
-import BotDynamicState (BotDynamicState)
+import BotDynamicState (BotDynamicState (dsPlanGraph))
 import Data.HashMap.Strict qualified as HashMap
-import Intent
-import Observation (Cost (Cost))
-import SC2.Grid (gridFromLines)
-import SC2.Ids.UnitTypeId
-  ( UnitTypeId
-      ( ProtossAssimilator
-      , ProtossGateway
-      , ProtossProbe
-      , ProtossPylon
-      )
-  )
-import SC2.Proto.Data (Alliance (Self))
+import Data.Map qualified as Map
+import Plan
 import Lens.Micro ((&), (.~))
+import SC2.Grid (gridFromLines)
+import SC2.Ids.UnitTypeId (UnitTypeId (ProtossNexus, ProtossPylon, ProtossProbe))
+import SC2.Proto.Data (Alliance (Self))
 import StepMonad (runStepM)
 import Target (Target (TargetPos))
 import Test.Hspec
 import TestFixtures (mkDynamicState, mkObservation, mkStaticInfo, mockUnit)
 
 intentDslTests :: Spec
-intentDslTests = describe "Intent DSL combinators" $ do
-  it "andThen executes next intent after completion" $ do
-    let rt =
-          IntentRuntime
-            { intentId = IntentId "andThen-complete"
-            , intentProgram =
-                andThen
-                  (PBuildStructure ProtossPylon (BSMonitoring 1 (TargetPos (3, 3))))
-                  (PBuildStructure ProtossPylon (BSMonitoring 1 (TargetPos (4, 4))))
-            , intentStartedFrame = 0
+intentDslTests = describe "Plan graph" $ do
+  it "composes dependencies and anchors into graph nodes" $ do
+    let order =
+          composeBuildOrder $ do
+            nexus <- build ProtossNexus
+            pylon <- afterSpawn nexus (buildNear nexus ProtossPylon)
+            afterComplete pylon (buildNear nexus ProtossPylon)
+        grid = gridFromLines ["          "]
+        ds = mkDynamicState (mkObservation [] 0) grid
+        (submitted, _, ds') =
+          runStepM (mkStaticInfo grid) HashMap.empty ds (submitBuildOrder order)
+        nodes = Map.elems (pgNodes (dsPlanGraph ds'))
+
+    submitted `shouldBe` PlanNodeRef 3
+    map pnStatus nodes `shouldBe` replicate 4 NodePending
+    map pnDependencies nodes
+      `shouldBe` [ [], [(PlanNodeRef 0, AfterSpawn)], [(PlanNodeRef 1, AfterComplete)]
+                 , [(PlanNodeRef 0, AfterComplete), (PlanNodeRef 1, AfterComplete), (PlanNodeRef 2, AfterComplete)]
+                 ]
+    map pnAnchor nodes `shouldBe` [Nothing, Just (PlanNodeRef 0), Just (PlanNodeRef 0), Nothing]
+
+  it "completes the build-order root after all nodes and propagates node failure" $ do
+    let grid = gridFromLines ["          "]
+        staticInfo = mkStaticInfo grid
+        ds = mkDynamicState (mkObservation [] 0) grid
+        order =
+          composeBuildOrder $ do
+            _ <- build ProtossNexus
+            _ <- build ProtossPylon
+            pure ()
+        (submitted, _, dsSubmitted) =
+          runStepM staticInfo HashMap.empty ds (submitBuildOrder order)
+        dsWithEmptyPrograms =
+          dsSubmitted
+            { dsPlanGraph =
+                (dsPlanGraph dsSubmitted)
+                  { pgNodes = Map.map (\node -> node{pnProgram = ProgramEmpty}) (pgNodes (dsPlanGraph dsSubmitted))
+                  }
             }
-        pylonA = mockUnit 101 ProtossPylon Self (3, 3, 0)
-        pylonB = mockUnit 102 ProtossPylon Self (4, 4, 0)
-        ds = mkDynamicState (mkObservation [pylonA, pylonB] 200) (gridFromLines ["          "])
-
-    snd (runIntentInTest ds rt) `shouldBe` IntentCompleted
-
-  it "andThen waits until the first structure is complete" $ do
-    let rt =
-          IntentRuntime
-            { intentId = IntentId "andThen-waits-for-completion"
-            , intentProgram =
-                andThen
-                  (PBuildStructure ProtossPylon (BSMonitoring 1 (TargetPos (3, 3))))
-                  (PBuildStructure ProtossPylon (BSMonitoring 2 (TargetPos (4, 4))))
-            , intentStartedFrame = 0
+        (successOutcomes, _, dsAfterSuccess) =
+          runStepM staticInfo HashMap.empty dsWithEmptyPrograms runPlanGraph
+        failedGraph =
+          (dsPlanGraph dsWithEmptyPrograms)
+            { pgNodes =
+                Map.adjust
+                  (\node -> node{pnStatus = NodeFailed})
+                  (PlanNodeRef 0)
+                  (pgNodes (dsPlanGraph dsWithEmptyPrograms))
             }
-        partialPylon = mockUnit 101 ProtossPylon Self (3, 3, 0) & #buildProgress .~ 0.5
-        ds = mkDynamicState (mkObservation [partialPylon] 200) (gridFromLines ["          "])
-        (runtime', status) = runIntentInTest ds rt
+        dsWithFailedNode = dsWithEmptyPrograms{dsPlanGraph = failedGraph}
+        (failureOutcomes, _, dsAfterFailure) =
+          runStepM staticInfo HashMap.empty dsWithFailedNode runPlanGraph
 
-    status `shouldBe` IntentRunning
-    case intentProgram runtime' of
-      PAndThen (PBuildStructure ProtossPylon (BSMonitoring 1 _)) _ -> pure ()
-      _ -> expectationFailure "the second branch should wait while the first is incomplete"
+    submitted `shouldBe` PlanNodeRef 2
+    Map.lookup (PlanNodeRef 2) successOutcomes `shouldBe` Just PlanCompleted
+    Map.lookup (PlanNodeRef 2) failureOutcomes `shouldBe` Just PlanFailed
+    Map.null (pgNodes (dsPlanGraph dsAfterSuccess)) `shouldBe` True
+    Map.null (pgNodes (dsPlanGraph dsAfterFailure)) `shouldBe` True
 
-  it "andThen keeps the active branch when it fails in the same frame" $ do
-    let rt =
-          IntentRuntime
-            { intentId = IntentId "andThen-active-failure"
-            , intentProgram =
-                andThen
-                  (PBuildStructure ProtossPylon (BSMonitoring 1 (TargetPos (3, 3))))
-                  (PBuildStructure ProtossPylon (BSAccepted 777 (TargetPos (4, 4)) 0 0))
-            , intentStartedFrame = 0
-            }
+  it "adds standalone build and train tasks to the same graph and counts planned units" $ do
+    let grid = gridFromLines ["          "]
         pylon = mockUnit 101 ProtossPylon Self (3, 3, 0)
-        ds = mkDynamicState (mkObservation [pylon] 200) (gridFromLines ["          "])
-        (runtime', status) = runIntentInTest ds rt
+        nexus = mockUnit 102 ProtossNexus Self (5, 5, 0)
+        ds = mkDynamicState (mkObservation [pylon, nexus] 0) grid
+        staticInfo = mkStaticInfo grid
+        (counts, _, ds') =
+          runStepM staticInfo HashMap.empty ds $ do
+            _ <- planBuild ProtossPylon
+            _ <- planTrain ProtossProbe
+            pylonCount <- expectedCount ProtossPylon
+            probeCount <- expectedCount ProtossProbe
+            pure (pylonCount, probeCount)
+        trainNode = Map.findWithDefault (error "train node was not inserted") (PlanNodeRef 1) (pgNodes (dsPlanGraph ds'))
 
-    status `shouldBe` IntentFailed
-    case intentProgram runtime' of
-      PBuildStructure ProtossPylon (BSAccepted 777 _ _ _) -> pure ()
-      _ -> expectationFailure "failure should retain the active second branch for cleanup"
+    counts `shouldBe` (2, 1)
+    case pnProgram trainNode of
+      TrainUnit ProtossProbe (TUWaiting 1) -> pure ()
+      _ -> expectationFailure "training node should include its scheduled count"
 
-  it "andThen fails fast when first branch fails" $ do
-    let rt =
-          IntentRuntime
-            { intentId = IntentId "andThen-fail-fast"
-            , intentProgram =
-                andThen
-                  (PBuildStructure ProtossPylon (BSAccepted 777 (TargetPos (20, 20)) 0 0))
-                  (PBuildStructure ProtossPylon (BSMonitoring 1 (TargetPos (3, 3))))
-            , intentStartedFrame = 0
+  it "does not count a structure twice after it has spawned" $ do
+    let grid = gridFromLines ["          "]
+        pylon = mockUnit 101 ProtossPylon Self (3, 3, 0) & #buildProgress .~ 0.5
+        ds = mkDynamicState (mkObservation [pylon] 0) grid
+        graph =
+          PlanGraph
+            { pgNextRef = 1
+            , pgNodes =
+                Map.singleton
+                  (PlanNodeRef 0)
+                  (PlanNode (PlanNodeRef 0) [] Nothing NodeActive (BuildStructure ProtossPylon (BSMonitoring 101 (TargetPos (3, 3))))
+                  )
             }
-        pylon = mockUnit 101 ProtossPylon Self (3, 3, 0)
-        ds = mkDynamicState (mkObservation [pylon] 200) (gridFromLines ["          "])
+        ds' = ds{dsPlanGraph = graph}
+        (count, _, _) =
+          runStepM (mkStaticInfo grid) HashMap.empty ds' (expectedCount ProtossPylon)
 
-    snd (runIntentInTest ds rt) `shouldBe` IntentFailed
-
-  it "andThen propagates NeedPrerequisite from active branch" $ do
-    let rt =
-          IntentRuntime
-            { intentId = IntentId "andThen-need-propagation"
-            , intentProgram =
-                andThen
-                  (PBuildStructure ProtossGateway (BSGathering (Cost 0 0)))
-                  (PBuildStructure ProtossPylon (BSMonitoring 1 (TargetPos (3, 3))))
-            , intentStartedFrame = 0
-            }
-        probe = mockUnit 301 ProtossProbe Self (2, 2, 0)
-        ds = mkDynamicState (mkObservation [probe] 200) (gridFromLines ["          "])
-
-    snd (runIntentInTest ds rt) `shouldBe` IntentNeedsPrerequisite ProtossPylon
-
-  it "assimilator placement failure does not request a pylon" $ do
-    let rt =
-          IntentRuntime
-            { intentId = IntentId "assimilator-no-geyser"
-            , intentProgram =
-                PBuildStructure ProtossAssimilator (BSGathering (Cost 75 0))
-            , intentStartedFrame = 0
-            }
-        probe = mockUnit 303 ProtossProbe Self (2, 2, 0)
-        ds = mkDynamicState (mkObservation [probe] 200) (gridFromLines ["          "])
-
-    snd (runIntentInTest ds rt) `shouldBe` IntentRunning
-
-  it "PThen AfterSpawn activates the right branch and keeps the left running" $ do
-    let rt =
-          IntentRuntime
-            { intentId = IntentId "sequence-after-spawn"
-            , intentProgram =
-                PBuildStructure ProtossPylon (BSAccepted 101 (TargetPos (3, 3)) 0 0)
-                  `afterSpawn`
-                    PBuildStructure ProtossPylon (BSMonitoring 2 (TargetPos (4, 4)))
-            , intentStartedFrame = 0
-            }
-        partialPylon = mockUnit 101 ProtossPylon Self (3, 3, 0) & #buildProgress .~ 0.5
-        ds = mkDynamicState (mkObservation [partialPylon] 200) (gridFromLines ["          "])
-        (runtime', status) = runIntentInTest ds rt
-
-    status `shouldBe` IntentRunning
-    case intentProgram runtime' of
-      PThenRunning AfterSpawn
-        (BranchRunning (PBuildStructure ProtossPylon (BSMonitoring _ _)))
-        (BranchRunning (PBuildStructure ProtossPylon (BSMonitoring _ _))) ->
-        pure ()
-      _ -> expectationFailure "right branch should activate at the left structure spawn"
-
-    let (runtimeNext, statusNext) = runIntentInTest ds runtime'
-    statusNext `shouldBe` IntentRunning
-    case intentProgram runtimeNext of
-      PThenRunning AfterSpawn
-        (BranchRunning (PBuildStructure ProtossPylon (BSMonitoring _ _)))
-        (BranchRunning (PBuildStructure ProtossPylon (BSMonitoring _ _))) ->
-          pure ()
-      _ -> expectationFailure "running PThen should keep a flat running state across ticks"
-
-  it "PThen AfterIssue activates the right branch after issue" $ do
-    let rt =
-          IntentRuntime
-            { intentId = IntentId "sequence-after-issue"
-            , intentProgram =
-                pThen AfterIssue
-                  (PBuildStructure ProtossPylon (BSIssued (Cost 100 0) 101 (TargetPos (3, 3)) 200))
-                  (PBuildStructure ProtossPylon (BSMonitoring 102 (TargetPos (4, 4))))
-            , intentStartedFrame = 0
-            }
-        builder = mockUnit 101 ProtossProbe Self (2, 2, 0)
-        ds = mkDynamicState (mkObservation [builder] 200) (gridFromLines ["          "])
-        (runtime', status) = runIntentInTest ds rt
-
-    status `shouldBe` IntentRunning
-    case intentProgram runtime' of
-      PThenRunning AfterIssue
-        (BranchRunning (PBuildStructure ProtossPylon (BSIssued _ 101 (TargetPos (3, 3)) _)))
-        (BranchRunning (PBuildStructure ProtossPylon (BSMonitoring 102 (TargetPos (4, 4))))) ->
-          pure ()
-      _ -> expectationFailure "right branch should activate at the left build issue"
-
-  it "PThenRunning marks a completed branch without ticking it again" $ do
-    let rt =
-          IntentRuntime
-            { intentId = IntentId "running-branch-completes"
-            , intentProgram =
-                PThenRunning AfterSpawn
-                  (BranchRunning (PBuildStructure ProtossPylon (BSMonitoring 101 (TargetPos (3, 3)))))
-                  (BranchRunning (PBuildStructure ProtossPylon (BSMonitoring 102 (TargetPos (4, 4)))))
-            , intentStartedFrame = 0
-            }
-        leftPylon = mockUnit 101 ProtossPylon Self (3, 3, 0) & #buildProgress .~ 0.5
-        rightPylon = mockUnit 102 ProtossPylon Self (4, 4, 0)
-        ds = mkDynamicState (mkObservation [leftPylon, rightPylon] 200) (gridFromLines ["          "])
-        (runtime', status) = runIntentInTest ds rt
-
-    status `shouldBe` IntentRunning
-    case intentProgram runtime' of
-      PThenRunning AfterSpawn
-        (BranchRunning (PBuildStructure ProtossPylon (BSMonitoring _ _)))
-        BranchFinished ->
-          pure ()
-      _ -> expectationFailure "completed branches should be marked finished"
-
-  it "PThen AfterComplete drops the head and starts the next intent" $ do
-    let rt =
-          IntentRuntime
-            { intentId = IntentId "sequence-after-complete"
-            , intentProgram =
-                pThen AfterComplete
-                  (PBuildStructure ProtossPylon (BSMonitoring 101 (TargetPos (3, 3))))
-                  (PBuildStructure ProtossPylon (BSMonitoring 102 (TargetPos (4, 4))))
-            , intentStartedFrame = 0
-            }
-        pylon = mockUnit 101 ProtossPylon Self (3, 3, 0)
-        ds = mkDynamicState (mkObservation [pylon] 200) (gridFromLines ["          "])
-        (runtime', status) = runIntentInTest ds rt
-
-    status `shouldBe` IntentRunning
-    case intentProgram runtime' of
-      PBuildStructure ProtossPylon (BSMonitoring 102 (TargetPos (4, 4))) ->
-        pure ()
-      _ -> expectationFailure "completed head should be dropped and the next step started"
-
-  it "andThen remains running when first branch blocks" $ do
-    let rt =
-          IntentRuntime
-            { intentId = IntentId "andThen-running"
-            , intentProgram =
-                andThen
-                  (PBuildStructure ProtossGateway (BSGathering (Cost 0 0)))
-                  (PBuildStructure ProtossPylon (BSMonitoring 1 (TargetPos (3, 3))))
-            , intentStartedFrame = 0
-            }
-        ds = mkDynamicState (mkObservation [] 200) (gridFromLines ["          "])
-
-    snd (runIntentInTest ds rt) `shouldBe` IntentRunning
-
-runIntentInTest ::
-  BotDynamicState -> IntentRuntime BotDynamicState -> (IntentRuntime BotDynamicState, IntentStatus)
-runIntentInTest ds rt =
-  let staticInfo = mkStaticInfo (gridFromLines (replicate 12 "            "))
-   in fst3 (runStepM staticInfo HashMap.empty ds (runIntent rt))
-
-fst3 :: (a, b, c) -> a
-fst3 (x, _, _) = x
+    count `shouldBe` 1

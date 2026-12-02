@@ -31,7 +31,7 @@ import SC2.Spatial
 import SC2.TilePos
 import "sc2monad" Utils
 
-import Intent hiding (unitHasOrder)
+import Plan hiding (unitHasOrder)
 import PlanM
 import SC2.TechTree
 import SC2.Utils
@@ -118,7 +118,7 @@ deathBall :: [Tech]
 deathBall = [TechUnit ProtossStalker]
 
 stepTowardsTechGoal ::
-  (HasObs d, HasGrid d, HasBuildIntents d) => [Tech] -> StepMonad d ()
+  (HasObs d, HasGrid d, HasPlanGraph d) => [Tech] -> StepMonad d ()
 stepTowardsTechGoal goal = do
   (si, abilities) <- agentAsk
 
@@ -159,12 +159,11 @@ stepTowardsTechGoal goal = do
         simLoop = show $ obs ^. #gameLoop
     case toBuild of
       TechUnit u -> do
-        if isUnitStructure u
-          then do
-            spawnIntentUnique (IntentId "step-towards-goal-build") (intentBuildStructure u)
-          else do
-            -- Unit training
-            spawnIntentUnique (IntentId "step-towards-goal-train") (intentTrainUnit u)
+        planned <- expectedCount u
+        when (planned == 0) $
+          if isUnitStructure u
+            then void (planBuild u)
+            else void (planTrain u)
       TechUpgrade upgrade -> do
         let upgradeAbility = researchDeps HashMap.! upgrade
             producer =
@@ -178,7 +177,7 @@ stepTowardsTechGoal goal = do
 
 data BotPhase
   = Opening
-  | BuildOrderExecutor (BuildOrder BotDynamicState) Observation UnitAbilities
+  | BuildOrderExecutor PlanNodeRef Observation UnitAbilities
   | BuildArmyAndWin Observation [Tech]
 
 strBotPhase :: BotPhase -> String
@@ -193,7 +192,7 @@ unitsData raw =
       .| mapC (\a -> (toEnum' $ a ^. #unitId, a))
       .| sinkList
 
-canAffordCopies :: (HasObs d, HasBuildIntents d) => UnitTypeId -> Int -> StepMonad d Bool
+canAffordCopies :: (HasObs d, HasPlanGraph d) => UnitTypeId -> Int -> StepMonad d Bool
 canAffordCopies uid count = do
   obs <- agentObs
   reserved <- agentGetReservedCost
@@ -202,7 +201,7 @@ canAffordCopies uid count = do
   pure $ obsResources obs + reserved >= totalCost
 
 issueSelfCommandReserveAware ::
-  (HasObs d, HasBuildIntents d) => AbilityId -> [Units.Unit] -> StepMonad d ()
+  (HasObs d, HasPlanGraph d) => AbilityId -> [Units.Unit] -> StepMonad d ()
 issueSelfCommandReserveAware _ [] = pure ()
 issueSelfCommandReserveAware ability executors = do
   si <- agentStatic
@@ -212,11 +211,12 @@ issueSelfCommandReserveAware ability executors = do
       when canAfford $ command [SelfCommand ability executors]
     Nothing -> command [SelfCommand ability executors]
 
-trainProbes :: (HasObs d, HasBuildIntents d) => StepMonad d ()
+trainProbes :: (HasObs d, HasPlanGraph d) => StepMonad d ()
 trainProbes = do
   obs <- agentObs
+  expectedProbes <- expectedCount ProtossProbe
+  graph <- (^. planGraphL) <$> agentGet
   let units = unitsSelf obs
-      probeCount = runConduitPure $ units .| unitTypeC ProtossProbe .| lengthC
       assimCount = runConduitPure $ units .| unitTypeC ProtossAssimilator .| lengthC
       nexuses :: [Units.Unit]
       nexuses =
@@ -227,18 +227,26 @@ trainProbes = do
             .| unitIdleC
       nexusCount = length nexuses
       optimalCount = assimCount * 3 + nexusCount * 16
-  when (optimalCount - probeCount > 0) $ issueSelfCommandReserveAware NEXUSTRAINPROBE nexuses
+      scheduledProbes =
+        length
+          [ ()
+          | node <- Map.elems (pgNodes graph)
+          , pnStatus node `elem` [NodePending, NodeActive]
+          , TrainUnit ProtossProbe _ <- [pnProgram node]
+          ]
+      tasksToSchedule = min (optimalCount - expectedProbes) (nexusCount - scheduledProbes)
+  replicateM_ (max 0 tasksToSchedule) (void (planTrain ProtossProbe))
 
 -- `Utils.dbg` ("trainProbes: optCount" ++ show optimalCount ++ " probes: " ++ show probeCount )
 
-intentExpandFull :: IntentProgram d
-intentExpandFull = workflow $ do
+intentExpandFull :: BuildOrder
+intentExpandFull = composeBuildOrder $ do
   nexus <- build ProtossNexus
   pylon <- afterSpawn nexus (buildNear nexus ProtossPylon)
   assimilator <- afterSpawn pylon (buildNear pylon ProtossAssimilator)
   afterComplete assimilator (buildNear pylon ProtossAssimilator)
 
-tryExpand :: (HasObs d, HasBuildIntents d) => StepMonad d ()
+tryExpand :: (HasObs d, HasPlanGraph d) => StepMonad d ()
 tryExpand = do
   obs <- agentObs
   let units = unitsSelf obs
@@ -274,7 +282,9 @@ tryExpand = do
         +|| length nexusesResources
         ||+ ""
 
-    spawnIntentUnique (IntentId "expanding") intentExpandFull
+    expectedNexuses <- expectedCount ProtossNexus
+    when (expectedNexuses == length nexusesResources) $
+      void (submitBuildOrder intentExpandFull)
 
 reassignIdleProbes :: (HasObs d) => StepMonad d ()
 reassignIdleProbes = do
@@ -360,10 +370,10 @@ reassignIdleProbes = do
             | idle <- idleWorkers
             ]
 
-buildPylons :: (HasObs d, HasGrid d, HasBuildIntents d) => StepMonad d ()
+buildPylons :: (HasObs d, HasGrid d, HasPlanGraph d) => StepMonad d ()
 buildPylons = do
   obs <- agentObs
-  buildOrderActive <- intentExists buildOrderIntentId
+  expectedPylons <- expectedCount ProtossPylon
   let foodCap = fromIntegral $ obs ^. (#playerCommon . #foodCap) -- `Utils.debug` ("minerals: " ++ show minerals)
       foodUsed = fromIntegral $ obs ^. (#playerCommon . #foodUsed)
 
@@ -381,10 +391,11 @@ buildPylons = do
               .| filterC (unitHasOrder PROTOSSBUILDPYLON)
 
       expectedFoodCap = 8 * incompletePylonsCount + 8 * orderedPylonsCount
+      scheduledPylons = expectedPylons - length (runC (unitsSelf obs .| unitTypeC ProtossPylon))
 
   -- TODO:
-  when (not buildOrderActive && foodCap + expectedFoodCap - foodUsed < 2) $
-    spawnIntentUnique (IntentId "buildPylons") (intentBuildStructure ProtossPylon)
+  when (foodCap + expectedFoodCap + 8 * scheduledPylons - foodUsed < 2) $
+    void (planBuild ProtossPylon)
 
 debugUnitPos = do
   heatMap <- (^. heatGroundEnemiesL) <$> agentGet
@@ -604,16 +615,9 @@ makeDynamicState obs grid = do
       (Cost 0 0)
       gen
       emptyArmy
-      Map.empty
+      emptyPlanGraph
       (ResourceRateState Seq.empty (ResourceRate (CostRate 0 0) (CostRate 0 0)))
       (istarEmpty grid)
-
-hasActiveBoIntent :: StepMonad BotDynamicState Bool
-hasActiveBoIntent = do
-  intents <- agentGetBuildIntents
-  pure $ any isBoIntentId (Map.keys intents)
- where
-  isBoIntentId (IntentId raw) = "bo-" `isPrefixOf` raw
 
 actionErrorToPending :: Proto.ActionError -> Maybe PendingActionError
 actionErrorToPending err =
@@ -684,27 +688,24 @@ trainMassUnit uid = unlessM isFullLimit $ do
       producersIdle =
         runC $
           unitsSelf obs .| unitTypeC producerType .| filterC ((== 1) . view #buildProgress) .| unitIdleC
+      scheduledTrains =
+        length
+          [ ()
+          | node <- Map.elems (pgNodes (dsPlanGraph ds))
+          , pnStatus node `elem` [NodePending, NodeActive]
+          , TrainUnit plannedUnit _ <- [pnProgram node]
+          , plannedUnit == uid
+          ]
 
   traceM . fmt $ "!!! TRAIN MAX: CAN BUILD " +|| producerTarget ||+ " " +|| uid ||+ ""
   traceM . fmt $ "!!! BUILD PRODUCERS:  " +|| producersLen ||+ " " +|| uid ||+ ""
   if producerTarget > producersLen
-    then
-      mapM_
-        ( \i ->
-            spawnIntentUnique
-              (IntentId (fmt $ "build-" +|| producerType ||+ i ||+ ""))
-              (intentBuildStructure producerType)
-        )
-        [producersLen + 1 .. producerTarget]
+    then do
+      expectedProducers <- expectedCount producerType
+      mapM_ (const (void (planBuild producerType))) [expectedProducers + 1 .. producerTarget]
     -- spent minerals
     else
-      mapM_
-        ( \sp ->
-            spawnIntentUnique
-              (IntentId (fmt $ "train-" +|| uid ||+ (sp ^. #tag) ||+ ""))
-              (intentTrainUnit uid)
-        )
-        producersIdle
+      mapM_ (const (void (planTrain uid))) [1 .. max 0 (length producersIdle - scheduledTrains)]
 
 targetProducerCount :: CostRate -> CostRate -> Int -> Int
 targetProducerCount quota unitRate producerCap =
@@ -807,25 +808,8 @@ agentStepPhase Opening =
   do
     obs <- agentObs
 
-    let nexus = maybeToList $ findNexus obs
-        -- fourGateBuild =
-        --   [ ProtossPylon
-        --   , ProtossAssimilator
-        --   , ProtossGateway
-        --   , ProtossCyberneticsCore
-        --   , ProtossAssimilator
-        --   , ProtossGateway
-        --   ]
-        -- expandBuild =
-        --   [ ProtossNexus
-        --   , ProtossRoboticsFacility
-        --   , ProtossGateway
-        --   , ProtossGateway
-        --   , ProtossAssimilator
-        --   , ProtossAssimilator
-        --   ]
-        opening =
-          Just $ workflow $ do
+    let opening =
+          composeBuildOrder $ do
             startPylon <- build ProtossPylon
             _ <- afterSpawn startPylon (build ProtossAssimilator)
             gateway <- afterComplete startPylon (build ProtossGateway)
@@ -833,19 +817,12 @@ agentStepPhase Opening =
             core <- afterComplete gateway (build ProtossCyberneticsCore)
             expansionNexus <- afterSpawn core (build ProtossNexus)
             afterSpawn expansionNexus (buildNear expansionNexus ProtossPylon)
-    -- expandBuild =
-    --   [ ProtossNexus
-    --   , ProtossRoboticsFacility
-    --   , ProtossGateway
-    --   , ProtossGateway
-    --   , ProtossAssimilator
-    --   , ProtossAssimilator
-    --   ]
 
     agentModifyGrid (gridUpdate obs)
-    issueSelfCommandReserveAware NEXUSTRAINPROBE nexus
-    return $ BuildOrderExecutor opening obs (HashMap.fromList [])
-agentStepPhase (BuildOrderExecutor buildOrder obsPrev abilitiesPrev) =
+    void (planTrain ProtossProbe)
+    rootToMonitor <- submitBuildOrder opening
+    return $ BuildOrderExecutor rootToMonitor obs (HashMap.fromList [])
+agentStepPhase (BuildOrderExecutor rootToMonitor obsPrev abilitiesPrev) =
   {-# SCC "agentStep:BuildOrderExecutor" #-}
   do
     debugUnitPos
@@ -855,16 +832,14 @@ agentStepPhase (BuildOrderExecutor buildOrder obsPrev abilitiesPrev) =
     obs <- agentObs
     abilities <- agentAbilities
     buildPylons
-    outcomes <- runTasks
-    buildOrder' <- runBO outcomes buildOrder
-    boIntentActive <- hasActiveBoIntent
-    unless boIntentActive trainProbes
-    if isNothing buildOrder'
-      then do
-        -- transit
-        return $ BuildArmyAndWin obs deathBall
-      else
-        return $ BuildOrderExecutor buildOrder' obs abilities
+    trainProbes
+    outcomes <- runPlanGraph
+    case Map.lookup rootToMonitor outcomes of
+      Just PlanFailed -> do
+        traceM . fmt $ "[build-order] root failed: " +|| rootToMonitor ||+ ""
+        pure (BuildArmyAndWin obs deathBall)
+      Just PlanCompleted -> pure (BuildArmyAndWin obs deathBall)
+      _ -> pure (BuildOrderExecutor rootToMonitor obs abilities)
 agentStepPhase (BuildArmyAndWin obsPrev deathBall) =
   {-# SCC "agentStep:BuildArmyAndWin" #-}
   do
@@ -879,14 +854,11 @@ agentStepPhase (BuildArmyAndWin obsPrev deathBall) =
     tryExpand
     agentArmyControl
     stepTowardsTechGoal deathBall
-    outcomes <- runTasks
+    buildPylons
+    trainMassUnit ProtossStalker
+    trainProbes
+    _ <- runPlanGraph
     -- when (unitsChanged obs obsPrev) $ do
     --  agentPut (obs, gridUpdate obs (gridFromImage $ gameInfo si ^. (#startRaw . #placementGrid))) -- >> command [Chat $ pack "grid updated"]
-
-    buildPylons
-
-    trainMassUnit ProtossStalker
-
-    trainProbes
 
     return $ BuildArmyAndWin obs deathBall

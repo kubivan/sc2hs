@@ -8,7 +8,7 @@ import Army.Class (HasArmy, getUnitMap)
 import ArmyHeatMap
 import Data.Functor ((<&>))
 import Data.HashMap.Strict qualified as HashMap
-import Intent
+import Plan
 import Istar
 import Lens.Micro ((%~), (^.))
 import Observation
@@ -28,7 +28,7 @@ data BotDynamicState = BotDynamicState
   , dsReservedCost :: !Cost
   , dsRandGen :: StdGen
   , dsArmy :: !Army
-  , dsIntents :: IntentStore BotDynamicState
+  , dsPlanGraph :: PlanGraph
   , dsResourceRateState :: !ResourceRateState
   , dsIstar :: !IstarState
   }
@@ -39,8 +39,8 @@ instance HasObs BotDynamicState where
 instance HasGrid BotDynamicState where
   gridL f s = f (dsGrid s) <&> \g -> s{dsGrid = g}
 
-instance HasBuildIntents BotDynamicState where
-  buildIntentsL f s = f (dsIntents s) <&> \intents -> s{dsIntents = intents}
+instance HasPlanGraph BotDynamicState where
+  planGraphL f s = f (dsPlanGraph s) <&> \graph -> s{dsPlanGraph = graph}
   reservedCostL f s = f (dsReservedCost s) <&> \c -> s{dsReservedCost = c}
 
 instance HasArmy BotDynamicState where
@@ -58,12 +58,6 @@ instance HasIstar BotDynamicState where
   scoutingL f s = f (dsIstar s) <&> \o -> s{dsIstar = o}
 
 getUnitMap bds = armyUnits $ dsArmy bds
-
-agentGetBuildIntents :: (HasBuildIntents d) => StepMonad d (IntentStore d)
-agentGetBuildIntents = agentGet <&> (^. buildIntentsL)
-
-agentModifyBuildIntents :: (HasBuildIntents d) => (IntentStore d -> IntentStore d) -> StepMonad d ()
-agentModifyBuildIntents f = agentModify (buildIntentsL %~ f)
 
 agentModifyArmy :: (Army -> Army) -> StepMonad BotDynamicState ()
 agentModifyArmy f =

@@ -12,7 +12,7 @@ module TestFixtures
 import Army.Army (emptyArmy)
 import BotDynamicState (BotDynamicState (..))
 import Data.HashMap.Strict qualified as HashMap
-import Data.Map qualified as Map
+import Plan (emptyPlanGraph)
 import Data.ProtoLens (defMessage)
 import Data.Word (Word32, Word64)
 import Lens.Micro ((&), (.~))
@@ -66,7 +66,7 @@ mkDynamicState obs grid =
     , dsReservedCost = Cost 0 0
     , dsRandGen = mkStdGen 7
     , dsArmy = emptyArmy
-    , dsIntents = Map.empty
+    , dsPlanGraph = emptyPlanGraph
     , dsResourceRateState = ResourceRateState Seq.empty (ResourceRate (CostRate 0 0) (CostRate 0 0))
     , dsIstar = istarEmpty grid
     }

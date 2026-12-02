@@ -22,8 +22,8 @@ executable lambdarookie01
       ArmyLogic
       Bot
       BotDynamicState
-      Intent
       Istar
+      Plan
       PlanM
       ResourceFlow
       ResourceFlowSM
@@ -91,9 +91,9 @@ test-suite lambdarookie01-test
       ArmyLogic
       Bot
       BotDynamicState
-      Intent
       Istar
       Main
+      Plan
       PlanM
       ResourceFlow
       ResourceFlowSM
