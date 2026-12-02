@@ -25,43 +25,29 @@ module StepMonadUtils
   )
 where
 
-import Actions (Action, DebugCommand (..), Line, getCmd, getExecutors)
+import Actions (DebugCommand (..), Line)
 import Footprint
 import Observation
-import SC2.Grid
+import SC2.Grid.Core (Grid, addMark, removeMark)
+import SC2.Grid.Utils (findPlacementPointInRadius)
 import SC2.Ids.UnitTypeId
-import SC2.Proto.Data (PlayerInfo, Point, Point2D, ResponseGameInfo, UnitTypeData)
+import SC2.Proto.Data (UnitTypeData)
 import SC2.Spatial
-import SC2.TechTree (UnitTraits, abilityExecutor, unitToAbility)
+import SC2.TechTree (abilityExecutor, unitToAbility)
 import SC2.TilePos
 import StepMonad
-import UnitAbilities
 import Units
-import Utils
 
-import Control.Monad.Reader
-import Control.Monad.State
-import Control.Monad.Trans.Maybe
-import Control.Monad.Writer.Strict
-import Data.Functor
-import Data.HashMap.Strict (HashMap)
 import Data.HashMap.Strict qualified as HashMap
-import Data.Set qualified as Set
-import Data.Text (pack)
-import Lens.Micro ((^.))
+import Lens.Micro ((&), (.~), (^.))
+import Lens.Micro.Extras (view)
 
 import Data.ProtoLens (defMessage)
 import Proto.S2clientprotocol.Common as C
 import Proto.S2clientprotocol.Common_Fields as C
 import Proto.S2clientprotocol.Raw_Fields qualified as PR
-import SC2.Geometry
 
 import Data.Maybe (fromMaybe, listToMaybe)
-import Debug.Trace
-import Lens.Micro (to, (&), (.~), (^.), (^..))
-import Lens.Micro.Extras (view)
-import Proto.S2clientprotocol.Data_Fields (sightRange)
-import SC2.Proto.Data qualified as D
 
 withObs :: (HasObs d) => (Observation -> a) -> StepMonad d a
 withObs f = f <$> agentObs
@@ -124,7 +110,6 @@ removeMarkSM fprint cpos = do
 
 -- debugUnit :: (HasObs d, HasGrid d) => Unit -> StepMonad d ()
 debugUnit unit = do
-  ds <- agentGet
   let unitPos :: Point
       unitPos = unit ^. PR.pos
       unitZ = unitPos ^. #z
@@ -140,7 +125,7 @@ debugUnit unit = do
       line = defMessage & #p0 .~ p0 & #p1 .~ p1
   StepMonad.debug [DebugLine [(colorGreen, line)]]
 
-debugUnitVec :: (HasObs d, HasGrid d) => Unit -> Point2D -> StepMonad d ()
+debugUnitVec :: Unit -> Point2D -> StepMonad d ()
 debugUnitVec unit vec2d = do
   ds <- agentGet
   let unitPos :: Point
