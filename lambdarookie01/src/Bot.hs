@@ -215,7 +215,7 @@ trainProbes :: (HasObs d, HasPlanGraph d) => StepMonad d ()
 trainProbes = do
   obs <- agentObs
   expectedProbes <- expectedCount ProtossProbe
-  graph <- (^. planGraphL) <$> agentGet
+  scheduledProbes <- scheduledCount ProtossProbe
   let units = unitsSelf obs
       assimCount = runConduitPure $ units .| unitTypeC ProtossAssimilator .| lengthC
       nexuses :: [Units.Unit]
@@ -227,13 +227,6 @@ trainProbes = do
             .| unitIdleC
       nexusCount = length nexuses
       optimalCount = assimCount * 3 + nexusCount * 16
-      scheduledProbes =
-        length
-          [ ()
-          | node <- Map.elems (pgNodes graph)
-          , pnStatus node `elem` [NodePending, NodeActive]
-          , TrainUnit ProtossProbe _ <- [pnProgram node]
-          ]
       tasksToSchedule = min (optimalCount - expectedProbes) (nexusCount - scheduledProbes)
   replicateM_ (max 0 tasksToSchedule) (void (planTrain ProtossProbe))
 

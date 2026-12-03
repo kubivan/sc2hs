@@ -31,6 +31,7 @@ module Plan
   , agentGetReservedCost
   , PlanStatus (..)
   , PendingActionError (..) -- TODO: fix or remove
+  , scheduledCount
   ) where
 
 import Actions (Action (PointCommand, SelfCommand, UnitCommand), UnitTag)
@@ -348,19 +349,16 @@ insertPlanNode anchor dependencies program = do
     )
   pure ref
 
-expectedCount :: (HasObs d, HasPlanGraph d) => UnitTypeId -> StepMonad d Int
-expectedCount uid = do
-  obs <- agentObs
+scheduledCount :: (HasPlanGraph d) => UnitTypeId -> StepMonad d Int
+scheduledCount uid = do
   graph <- agentGet <&> (^. planGraphL)
-  let observed = length (runC (unitsSelf obs .| unitTypeC uid))
-      scheduled =
-        length
-          [ ()
-          | node <- Map.elems (pgNodes graph)
-          , pnStatus node `elem` [NodePending, NodeActive]
-          , nodeContributes (pnProgram node)
-          ]
-  pure (observed + scheduled)
+  pure $
+    length
+      [ ()
+      | node <- Map.elems (pgNodes graph)
+      , pnStatus node `elem` [NodePending, NodeActive]
+      , nodeContributes (pnProgram node)
+      ]
  where
   nodeContributes program =
     case program of
@@ -371,6 +369,13 @@ expectedCount uid = do
             BSMonitoring{} -> False
             _ -> True
       TrainUnit unitType _ -> unitType == uid
+
+expectedCount :: (HasObs d, HasPlanGraph d) => UnitTypeId -> StepMonad d Int
+expectedCount uid = do
+  obs <- agentObs
+  scheduled <- scheduledCount uid
+  let observed = length $ runC $ unitsSelf obs .| unitTypeC uid
+  pure (observed + scheduled)
 
 releaseLandTarget :: (HasGrid d) => UnitTypeId -> Target -> StepMonad d ()
 releaseLandTarget uid (TargetPos pos) =
