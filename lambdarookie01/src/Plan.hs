@@ -13,10 +13,8 @@ module Plan
   , EdgeTrigger (..)
   , HasPlanGraph (..)
   , runPlanGraph
-  , BuildOrder
   , BuildOrderProgram
   , composeBuildOrder
-  , submitBuildOrder
   , cancelPlanNodes
   , build
   , buildNear
@@ -38,7 +36,7 @@ import Actions (Action (PointCommand, SelfCommand, UnitCommand), UnitTag)
 import AgentBulidUtils
 import Conduit (filterC, findC, runConduitPure, (.|))
 import Control.Monad (unless, void, when)
-import Control.Monad.State.Strict (State, get, modify', put, runState)
+import Control.Monad.State.Strict (StateT, lift, modify', runStateT)
 import Data.Functor ((<&>))
 import Data.HashMap.Strict qualified as HashMap
 import Data.Map (Map)
@@ -142,10 +140,8 @@ data PlanGraph = PlanGraph
 emptyPlanGraph :: PlanGraph
 emptyPlanGraph = PlanGraph 0 Map.empty
 
-newtype BuildOrderProgram a = BuildOrderProgram (State (Int, [PlanNode]) a)
+newtype BuildOrderProgram d a = BuildOrderProgram (StateT [PlanNodeRef] (StepMonad d) a)
   deriving (Functor, Applicative, Monad)
-
-type BuildOrder = (PlanNode, [PlanNode])
 
 -- A single tick is a small transition algebra: stay blocked until next frame,
 -- continue immediately in the current frame, finish, or request a prerequisite.
@@ -204,108 +200,71 @@ buildStartTimeoutFrames = 16 * 20
 maxNodeTransitionsPerFrame :: Int
 maxNodeTransitionsPerFrame = 8
 
-composeBuildOrder :: BuildOrderProgram a -> BuildOrder
-composeBuildOrder (BuildOrderProgram builder) =
-  let (_, (nextRef, nodes)) = runState builder (0, [])
-      rootRef = PlanNodeRef nextRef
-      root =
-        PlanNode
-          { pnRef = rootRef
-          , pnDependencies = [(pnRef node, AfterComplete) | node <- nodes]
-          , pnAnchor = Nothing
-          , pnStatus = NodePending
-          , pnProgram = ProgramEmpty
-          }
-   in (root, nodes)
+composeBuildOrder ::
+  (HasPlanGraph d) =>
+  BuildOrderProgram d a ->
+  StepMonad d PlanNodeRef
+composeBuildOrder (BuildOrderProgram builder) = do
+  (_, refs) <- runStateT builder []
+  insertPlanNode Nothing [(ref, AfterComplete) | ref <- refs] ProgramEmpty
 
-build :: UnitTypeId -> BuildOrderProgram PlanNodeRef
+build :: (HasPlanGraph d) => UnitTypeId -> BuildOrderProgram d PlanNodeRef
 build = addBuildOrderNode Nothing
 
-buildNear :: PlanNodeRef -> UnitTypeId -> BuildOrderProgram PlanNodeRef
+buildNear :: (HasPlanGraph d) => PlanNodeRef -> UnitTypeId -> BuildOrderProgram d PlanNodeRef
 buildNear anchor = addBuildOrderNode (Just anchor)
 
-addBuildOrderNode :: Maybe PlanNodeRef -> UnitTypeId -> BuildOrderProgram PlanNodeRef
+addBuildOrderNode ::
+  (HasPlanGraph d) =>
+  Maybe PlanNodeRef ->
+  UnitTypeId ->
+  BuildOrderProgram d PlanNodeRef
 addBuildOrderNode anchor uid = BuildOrderProgram $ do
-  (nextId, nodes) <- get
-  let ref = PlanNodeRef nextId
-      node =
-        PlanNode
-          { pnRef = ref
-          , pnDependencies = []
-          , pnAnchor = anchor
-          , pnProgram = BuildStructure uid BSReserving
-          , pnStatus = NodePending
-          }
-  put (nextId + 1, nodes ++ [node])
+  ref <- lift (insertPlanNode anchor [] (BuildStructure uid BSReserving))
+  modify' (++ [ref])
   pure ref
 
 afterIssue ::
+  (HasPlanGraph d) =>
   PlanNodeRef ->
-  BuildOrderProgram PlanNodeRef ->
-  BuildOrderProgram PlanNodeRef
+  BuildOrderProgram d PlanNodeRef ->
+  BuildOrderProgram d PlanNodeRef
 afterIssue = startAfter AfterIssue
 
 afterSpawn ::
+  (HasPlanGraph d) =>
   PlanNodeRef ->
-  BuildOrderProgram PlanNodeRef ->
-  BuildOrderProgram PlanNodeRef
+  BuildOrderProgram d PlanNodeRef ->
+  BuildOrderProgram d PlanNodeRef
 afterSpawn = startAfter AfterSpawn
 
 afterComplete ::
+  (HasPlanGraph d) =>
   PlanNodeRef ->
-  BuildOrderProgram PlanNodeRef ->
-  BuildOrderProgram PlanNodeRef
+  BuildOrderProgram d PlanNodeRef ->
+  BuildOrderProgram d PlanNodeRef
 afterComplete = startAfter AfterComplete
 
 startAfter ::
+  (HasPlanGraph d) =>
   EdgeTrigger ->
   PlanNodeRef ->
-  BuildOrderProgram PlanNodeRef ->
-  BuildOrderProgram PlanNodeRef
+  BuildOrderProgram d PlanNodeRef ->
+  BuildOrderProgram d PlanNodeRef
 startAfter trigger parent action = do
   child <- action
-  BuildOrderProgram $ modify' $ \(nextId, nodes) ->
-    ( nextId
-    , map
-        ( \node ->
-            if pnRef node == child
-              then
-                node
-                  { pnDependencies =
-                      pnDependencies node ++ [(parent, trigger)]
-                  }
-              else node
-        )
-        nodes
-    )
+  BuildOrderProgram . lift $
+    agentModify $
+      planGraphL
+        %~ \graph ->
+          graph
+            { pgNodes =
+                Map.adjust
+                  (\node -> node{pnDependencies = pnDependencies node ++ [(parent, trigger)]})
+                  child
+                  (pgNodes graph)
+            }
   pure child
-
-submitBuildOrder ::
-  (HasPlanGraph d) =>
-  BuildOrder ->
-  StepMonad d PlanNodeRef
-submitBuildOrder (rootNode, buildOrder) = do
-  graph <- agentGet <&> (^. planGraphL)
-  let templateNodes = buildOrder ++ [rootNode]
-      nextRef = pgNextRef graph
-  let refs =
-        [PlanNodeRef ref | ref <- [nextRef .. nextRef + length templateNodes - 1]]
-      refMap = Map.fromList (zip (map pnRef templateNodes) refs)
-      remap ref = refMap Map.! ref
-      install node =
-        node
-          { pnRef = remap (pnRef node)
-          , pnDependencies = [(remap ref, edge) | (ref, edge) <- pnDependencies node]
-          , pnAnchor = remap <$> pnAnchor node
-          }
-      nodes = map install templateNodes
-      graph' =
-        graph
-          { pgNextRef = nextRef + length nodes
-          , pgNodes = foldl' (\current node -> Map.insert (pnRef node) node current) (pgNodes graph) nodes
-          }
-  agentModify (planGraphL .~ graph')
-  pure (remap (pnRef rootNode))
 
 cancelPlanNodes :: (HasGrid d, HasPlanGraph d) => [PlanNodeRef] -> StepMonad d ()
 cancelPlanNodes refs = do

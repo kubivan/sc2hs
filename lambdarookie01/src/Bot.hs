@@ -232,7 +232,7 @@ trainProbes = do
 
 -- `Utils.dbg` ("trainProbes: optCount" ++ show optimalCount ++ " probes: " ++ show probeCount )
 
-intentExpandFull :: BuildOrder
+intentExpandFull :: (HasPlanGraph d) => StepMonad d PlanNodeRef
 intentExpandFull = composeBuildOrder $ do
   nexus <- build ProtossNexus
   pylon <- afterSpawn nexus (buildNear nexus ProtossPylon)
@@ -277,7 +277,7 @@ tryExpand = do
 
     expectedNexuses <- expectedCount ProtossNexus
     when (expectedNexuses == length nexusesResources) $
-      void (submitBuildOrder intentExpandFull)
+      void intentExpandFull
 
 reassignIdleProbes :: (HasObs d) => StepMonad d ()
 reassignIdleProbes = do
@@ -801,19 +801,17 @@ agentStepPhase Opening =
   do
     obs <- agentObs
 
-    let opening =
-          composeBuildOrder $ do
-            startPylon <- build ProtossPylon
-            _ <- afterSpawn startPylon (build ProtossAssimilator)
-            gateway <- afterComplete startPylon (build ProtossGateway)
-            _ <- afterSpawn gateway (build ProtossAssimilator)
-            core <- afterComplete gateway (build ProtossCyberneticsCore)
-            expansionNexus <- afterSpawn core (build ProtossNexus)
-            afterSpawn expansionNexus (buildNear expansionNexus ProtossPylon)
-
     agentModifyGrid (gridUpdate obs)
     void (planTrain ProtossProbe)
-    rootToMonitor <- submitBuildOrder opening
+    rootToMonitor <-
+      composeBuildOrder $ do
+        startPylon <- build ProtossPylon
+        _ <- afterSpawn startPylon (build ProtossAssimilator)
+        gateway <- afterComplete startPylon (build ProtossGateway)
+        _ <- afterSpawn gateway (build ProtossAssimilator)
+        core <- afterComplete gateway (build ProtossCyberneticsCore)
+        expansionNexus <- afterSpawn core (build ProtossNexus)
+        afterSpawn expansionNexus (buildNear expansionNexus ProtossPylon)
     return $ BuildOrderExecutor rootToMonitor obs (HashMap.fromList [])
 agentStepPhase (BuildOrderExecutor rootToMonitor obsPrev abilitiesPrev) =
   {-# SCC "agentStep:BuildOrderExecutor" #-}

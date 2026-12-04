@@ -48,15 +48,14 @@ stepFlowTests = describe "Step flow (mocked)" $ do
           Nothing -> expectationFailure "build-order root should be installed in the graph"
       _ -> expectationFailure "Opening should enter BuildOrderExecutor"
 
-  it "submits build-order tasks and their root into the shared graph" $ do
+  it "composes build-order tasks directly into the shared graph" $ do
     let grid = gridFromLines ["          ", "          ", "          "]
         ds0 = mkDynamicState (mkObservation [] 0) grid
-        opening =
-          composeBuildOrder $ do
-            pylon <- build ProtossPylon
-            afterSpawn pylon (build ProtossAssimilator)
         (rootRef, _, ds') =
-          runStepM (mkStaticInfo grid) HashMap.empty ds0 (submitBuildOrder opening)
+          runStepM (mkStaticInfo grid) HashMap.empty ds0 $
+            composeBuildOrder $ do
+              pylon <- build ProtossPylon
+              afterSpawn pylon (build ProtossAssimilator)
         nodes = pgNodes (dsPlanGraph ds')
 
     Map.keys nodes `shouldBe` [PlanNodeRef 0, PlanNodeRef 1, PlanNodeRef 2]

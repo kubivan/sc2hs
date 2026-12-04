@@ -3,8 +3,9 @@ module PlanM where
 import Control.Monad (foldM)
 import Plan
 import SC2.Ids.UnitTypeId (UnitTypeId)
+import StepMonad
 
-boFromUnits :: [UnitTypeId] -> BuildOrder
+boFromUnits :: (HasPlanGraph d) => [UnitTypeId] -> StepMonad d PlanNodeRef
 boFromUnits [] = composeBuildOrder (pure ())
 boFromUnits (first : rest) =
   composeBuildOrder $ do

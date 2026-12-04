@@ -17,7 +17,6 @@ import Plan
   ( PlanGraph (pgNodes)
   , PlanNode (pnStatus)
   , PlanNodeStatus (NodeActive, NodePending)
-  , submitBuildOrder
   )
 import Data.Maybe (catMaybes)
 import Data.ProtoLens (defMessage)
@@ -234,7 +233,7 @@ testBuildOrderCompletesBuildings conn = do
     BotAgent _ staticInfo ds env -> do
       let (rootRef, _, ds') =
             runStepM staticInfo abilityMap (ds{dsObs = obs}) $
-              submitBuildOrder (boFromUnits targetBuildOrder)
+              boFromUnits targetBuildOrder
       pure $ BotAgent (BuildOrderExecutor rootRef obs abilityMap) staticInfo ds' env
 
   waitUntilBuildOrderComplete conn 8000 injected

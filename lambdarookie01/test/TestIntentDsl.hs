@@ -18,15 +18,14 @@ import TestFixtures (mkDynamicState, mkObservation, mkStaticInfo, mockUnit)
 intentDslTests :: Spec
 intentDslTests = describe "Plan graph" $ do
   it "composes dependencies and anchors into graph nodes" $ do
-    let order =
-          composeBuildOrder $ do
-            nexus <- build ProtossNexus
-            pylon <- afterSpawn nexus (buildNear nexus ProtossPylon)
-            afterComplete pylon (buildNear nexus ProtossPylon)
-        grid = gridFromLines ["          "]
+    let grid = gridFromLines ["          "]
         ds = mkDynamicState (mkObservation [] 0) grid
         (submitted, _, ds') =
-          runStepM (mkStaticInfo grid) HashMap.empty ds (submitBuildOrder order)
+          runStepM (mkStaticInfo grid) HashMap.empty ds $
+            composeBuildOrder $ do
+              nexus <- build ProtossNexus
+              pylon <- afterSpawn nexus (buildNear nexus ProtossPylon)
+              afterComplete pylon (buildNear nexus ProtossPylon)
         nodes = Map.elems (pgNodes (dsPlanGraph ds'))
 
     submitted `shouldBe` PlanNodeRef 3
@@ -41,13 +40,12 @@ intentDslTests = describe "Plan graph" $ do
     let grid = gridFromLines ["          "]
         staticInfo = mkStaticInfo grid
         ds = mkDynamicState (mkObservation [] 0) grid
-        order =
-          composeBuildOrder $ do
-            _ <- build ProtossNexus
-            _ <- build ProtossPylon
-            pure ()
         (submitted, _, dsSubmitted) =
-          runStepM staticInfo HashMap.empty ds (submitBuildOrder order)
+          runStepM staticInfo HashMap.empty ds $
+            composeBuildOrder $ do
+              _ <- build ProtossNexus
+              _ <- build ProtossPylon
+              pure ()
         dsWithEmptyPrograms =
           dsSubmitted
             { dsPlanGraph =
