@@ -37,11 +37,13 @@ getFootprint id = case id of
   ProtossNexus ->
     createFootprint $
       unlines
-        [ "#####"
-        , "#####"
-        , "##c##"
-        , "#####"
-        , "#####"
+        [ "......."
+        , ".#####."
+        , ".#####."
+        , ".##c##."
+        , ".#####."
+        , ".#####."
+        , "......."
         ]
   ProtossForge ->
     createFootprint $

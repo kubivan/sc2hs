@@ -64,6 +64,7 @@ canPlaceBuilding :: Grid -> Grid -> TilePos -> Footprint -> Bool
 canPlaceBuilding grid heightMap (cx, cy) (Footprint pixels) =
   all pixelOk pixels && sameHeight pixels
  where
+  pixelOk (_, _, '.') = True
   pixelOk (x, y, _) = case grid !? (cx + x, cy + y) of
     Nothing -> False
     Just p -> p == ' ' -- TODO: now . has multiple meanings, rework
