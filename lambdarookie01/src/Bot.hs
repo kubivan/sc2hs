@@ -153,27 +153,25 @@ stepTowardsTechGoal goal = do
   traceM . fmt $ "currentTechs" +|| currentTechs ||+ ""
   traceM . fmt $ "availTech" +|| availTechs ||+ ""
   traceM . fmt $ "Path towards goal" +|| pathTobuild ||+ ""
-  unless (null pathTobuild) $ do
-    obs <- agentObs
-    let toBuild = head pathTobuild
-        simLoop = show $ obs ^. #gameLoop
-    case toBuild of
-      TechUnit u -> do
-        planned <- expectedCount u
-        when (planned == 0) $
-          if isUnitStructure u
-            then void (planBuild u)
-            else void (planTrain u)
-      TechUpgrade upgrade -> do
-        let upgradeAbility = researchDeps HashMap.! upgrade
-            producer =
-              head $
-                runC $
-                  unitsSelf obs
-                    -- .| unitIdleC
-                    .| unitTypeC (abilityExecutor HashMap.! upgradeAbility)
-        issueSelfCommandReserveAware upgradeAbility [producer]
-      _ -> error "not implemented"
+  let toBuild = listToMaybe pathTobuild
+  case toBuild of
+    Just (TechUnit u) -> do
+      planned <- expectedCount u
+      when (planned == 0) $
+        if isUnitStructure u
+          then void (planBuild u)
+          else void (planTrain u)
+    Just (TechUpgrade upgrade) -> do
+      let upgradeAbility = researchDeps HashMap.! upgrade
+          producer =
+            head $
+              runC $
+                unitsSelf obs
+                  -- .| unitIdleC
+                  .| unitTypeC (abilityExecutor HashMap.! upgradeAbility)
+      issueSelfCommandReserveAware upgradeAbility [producer]
+    Nothing -> pure ()
+    _ -> error "not implemented"
 
 data BotPhase
   = Opening
