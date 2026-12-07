@@ -435,7 +435,7 @@ findProducerTag producerType unavailableTags = do
       .| findC (const True)
 
 commandBuild ::
-  (HasObs d, HasGrid d) =>
+  (HasObs d) =>
   Unit ->
   UnitTypeId ->
   Target ->
@@ -445,21 +445,22 @@ commandBuild builder uid target = do
   let ability = unitToAbility (unitTraits si) uid
   case target of
     TargetPos pos -> do
-      agentModifyGrid (\grid -> addMark grid (getFootprint uid) pos)
       command [PointCommand ability [builder] (toPoint2D pos)]
     TargetUnit targetUnit ->
       command [UnitCommand ability [builder] targetUnit]
 
-commandMove ::
-  (HasObs d) =>
+commandMoveToTarget ::
+  (HasObs d, HasGrid d) =>
   Unit ->
   Target ->
+  UnitTypeId ->
   StepMonad d ()
-commandMove builder target = do
+commandMoveToTarget builder target uid = do
   case target of
     TargetPos pos -> do
+      agentModifyGrid (\grid -> addMark grid (getFootprint uid) pos)
       command [PointCommand MOVE [builder] (toPoint2D pos)]
-    TargetUnit targetUnit ->
+    TargetUnit targetUnit -> do
       command [PointCommand MOVE [builder] (toPoint2D . tilePos $ targetUnit)]
 
 unitHasOrder :: AbilityId -> Unit -> Bool
@@ -598,7 +599,7 @@ tickBuildPhase iid uid placementAnchor currentPhase =
                         then retryNextFrame
                         else stepNeedResult ProtossPylon
                 Just target -> do
-                  commandMove builder target
+                  commandMoveToTarget builder target uid
                   frame <- (^. #gameLoop) <$> agentObs
                   goNextFrame (BSMove reserved (builder ^. #tag) target frame)
         BSMove reserved builder target startFrame -> do
