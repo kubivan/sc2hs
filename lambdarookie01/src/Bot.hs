@@ -115,7 +115,7 @@ deathBall :: [Tech]
 -- deathBall = [TechUnit ProtossObserver, TechUnit ProtossImmortal]
 
 -- deathBall = [TechUnit ProtossTempest]
-deathBall = [TechUnit ProtossStalker]
+deathBall = [TechUnit ProtossColossus]
 
 stepTowardsTechGoal ::
   (HasObs d, HasGrid d, HasPlanGraph d) => [Tech] -> StepMonad d ()
@@ -234,8 +234,8 @@ intentExpandFull :: (HasPlanGraph d) => StepMonad d PlanNodeRef
 intentExpandFull = composeBuildOrder $ do
   nexus <- build ProtossNexus
   pylon <- afterSpawn nexus (buildNear nexus ProtossPylon)
-  assimilator <- afterSpawn pylon (buildNear pylon ProtossAssimilator)
-  afterComplete assimilator (buildNear pylon ProtossAssimilator)
+  _assimilator1 <- afterSpawn nexus (buildNear nexus ProtossAssimilator)
+  afterSpawn nexus (buildNear nexus ProtossAssimilator)
 
 tryExpand :: (HasObs d, HasPlanGraph d) => StepMonad d ()
 tryExpand = do

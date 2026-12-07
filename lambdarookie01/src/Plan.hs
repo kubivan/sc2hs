@@ -28,7 +28,7 @@ module Plan
   , agentCanAffordWith
   , agentGetReservedCost
   , PlanStatus (..)
-  , PendingActionError (..) -- TODO: fix or remove
+  , PendingActionError (..)
   , scheduledCount
   ) where
 
@@ -39,7 +39,6 @@ import Control.Monad (unless, void, when)
 import Control.Monad.State.Strict (StateT, lift, modify', runStateT)
 import Data.Functor ((<&>))
 import Data.HashMap.Strict qualified as HashMap
-import Data.Map (Map)
 import Data.Map qualified as Map
 import Data.Maybe (fromJust, isJust, isNothing, listToMaybe, maybeToList)
 import Data.Set qualified as Set
@@ -48,7 +47,7 @@ import Debug.Trace (trace, traceM)
 import Fmt (fmt, (+||), (||+))
 import Fmt qualified
 import Footprint (getFootprint)
-import Lens.Micro (Lens', (%~), (.~), (^.))
+import Lens.Micro ((%~), (.~), (^.))
 import Lens.Micro.Extras
 import Observation
   ( Cost (..)
@@ -56,6 +55,7 @@ import Observation
   , obsResources
   , unitsSelf
   )
+import PlanGraph
 import SC2.Grid
   ( addMark
   , removeMark
@@ -72,73 +72,10 @@ import StepMonadUtils (abilityAvailableForUnit, agentUnitCost)
 import Target (Target (..))
 import Units (Unit, runC, unitIdleC, unitOrders, unitTypeC)
 
-data PlanStatus
-  = PlanRunning
-  | PlanCompleted
-  | PlanFailed
-  | PlanNeedsPrerequisite UnitTypeId
-  deriving (Eq, Show)
-
-data BuildStructurePhase
-  = BSReserving
-  | BSWaitResources Cost
-  | BSGathering Cost
-  | BSMove Cost UnitTag Target Word32
-  | BSIssued Cost UnitTag Target Word32
-  | -- builder, unit, startFrame, distance
-    BSAccepted UnitTag Target Word32 Word32
-  | BSMonitoring UnitTag Target
-  deriving (Show)
-
-data TrainUnitPhase
-  = TUWaiting Int
-  | TUGathering Cost Int
-  | TUAwaitSpawn UnitTag Int
-  deriving (Show)
-
-data EdgeTrigger
-  = AfterIssue
-  | AfterSpawn
-  | AfterComplete
-  deriving (Eq, Show)
-
 data IntentPhase
   = PhaseIssued
   | PhaseSpawned
   | PhaseCompleted
-
-newtype PlanNodeRef = PlanNodeRef Int
-  deriving (Eq, Ord, Show)
-
-data PlanNodeStatus
-  = NodePending
-  | NodeActive
-  | NodeCompleted
-  | NodeFailed
-  deriving (Eq, Show)
-
-data NodeProgram
-  = ProgramEmpty
-  | BuildStructure UnitTypeId BuildStructurePhase
-  | TrainUnit UnitTypeId TrainUnitPhase
-  deriving (Show)
-
-data PlanNode = PlanNode
-  { pnRef :: PlanNodeRef
-  , pnDependencies :: [(PlanNodeRef, EdgeTrigger)]
-  , pnAnchor :: Maybe PlanNodeRef
-  , pnStatus :: PlanNodeStatus
-  , pnProgram :: NodeProgram
-  }
-  deriving (Show)
-
-data PlanGraph = PlanGraph
-  { pgNextRef :: Int
-  , pgNodes :: Map PlanNodeRef PlanNode
-  }
-
-emptyPlanGraph :: PlanGraph
-emptyPlanGraph = PlanGraph 0 Map.empty
 
 newtype BuildOrderProgram d a = BuildOrderProgram (StateT [PlanNodeRef] (StepMonad d) a)
   deriving (Functor, Applicative, Monad)
@@ -171,12 +108,6 @@ data PendingActionError = PendingActionError
   , paeAbilityId :: AbilityId
   }
   deriving (Eq, Show)
-
-type PlanOutcomeStore = Map PlanNodeRef PlanStatus
-
-class HasPlanGraph d where
-  planGraphL :: Lens' d PlanGraph
-  reservedCostL :: Lens' d Cost
 
 agentCanAffordWith :: (HasObs d, HasPlanGraph d) => Cost -> UnitTypeId -> StepMonad d Bool
 agentCanAffordWith localReserved uid = do
@@ -283,6 +214,20 @@ cancelPlanNodes refs = do
 
 planBuild :: (HasPlanGraph d) => UnitTypeId -> StepMonad d PlanNodeRef
 planBuild uid = insertPlanNode Nothing [] (BuildStructure uid BSReserving)
+
+ensurePrerequisite :: (HasPlanGraph d) => UnitTypeId -> StepMonad d ()
+ensurePrerequisite uid = do
+  graph <- agentGet <&> (^. planGraphL)
+  let alreadyScheduled =
+        any
+          ( \node ->
+              pnStatus node `elem` [NodePending, NodeActive]
+                && case pnProgram node of
+                  BuildStructure unitType _ -> unitType == uid
+                  _ -> False
+          )
+          (Map.elems (pgNodes graph))
+  unless alreadyScheduled (void (planBuild uid))
 
 planTrain :: (HasObs d, HasPlanGraph d) => UnitTypeId -> StepMonad d PlanNodeRef
 planTrain uid = do
@@ -450,15 +395,18 @@ commandBuild builder uid target = do
       command [UnitCommand ability [builder] targetUnit]
 
 commandMoveToTarget ::
-  (HasObs d, HasGrid d) =>
+  (HasObs d, HasGrid d, HasPlanGraph d) =>
   Unit ->
   Target ->
   UnitTypeId ->
   StepMonad d ()
 commandMoveToTarget builder target uid = do
+  graph <- agentGet <&> (^. planGraphL)
+  let reservedTargets' = target `Set.insert` pgReservedTargets graph
+  agentModify (planGraphL .~ graph{pgReservedTargets = reservedTargets'})
   case target of
     TargetPos pos -> do
-      agentModifyGrid (\grid -> addMark grid (getFootprint uid) pos)
+      -- agentModifyGrid (\grid -> addMark grid (getFootprint uid) pos)
       command [PointCommand MOVE [builder] (toPoint2D pos)]
     TargetUnit targetUnit -> do
       command [PointCommand MOVE [builder] (toPoint2D . tilePos $ targetUnit)]
@@ -469,8 +417,9 @@ unitHasOrder order u = order `elem` unitOrders u
 formatUnitOrders :: Unit -> String
 formatUnitOrders = show . unitOrders
 
-traceBuilderOrders :: (HasObs d) => PlanNodeRef -> BuildStructurePhase -> StepMonad d ()
-traceBuilderOrders iid phase =
+traceBuilderOrders ::
+  (HasObs d) => PlanNodeRef -> BuildStructurePhase -> UnitTypeId -> StepMonad d ()
+traceBuilderOrders iid phase uid =
   case phase of
     BSIssued _ builder _ _ -> logOrders builder
     BSMove _ builder _ _ -> logOrders builder
@@ -481,12 +430,16 @@ traceBuilderOrders iid phase =
   logOrders builder = do
     obs <- agentObs
     case getUnit obs builder of
-      Nothing -> traceM . fmt $ "[builder-orders][" +|| iid ||+ "] builder missing: " +|| builder ||+ ""
+      Nothing ->
+        traceM . fmt $
+          "[builder-orders][" +|| iid ||+ "] " +|| uid ||+ " builder missing: " +|| builder ||+ ""
       Just unit ->
         traceM . fmt $
           "[builder-orders]["
             +|| iid
-            ||+ "] builder="
+            ||+ "]"
+            +|| uid
+            ||+ " builder="
             +|| builder
             ||+ " orders="
             +|| Fmt.build (formatUnitOrders unit)
@@ -740,13 +693,20 @@ tickProgram _ _ ProgramEmpty = stepDoneResult ProgramEmpty PlanCompleted Nothing
 tickProgram anchor ref (BuildStructure uid phase) = tickBuildStructure ref uid anchor phase
 tickProgram _ ref (TrainUnit uid phase) = tickTrainUnit ref uid phase
 
-runNodeProgram ::
+runNodeProgramLoop ::
   (HasObs d, HasGrid d, HasPlanGraph d) =>
   Maybe TilePos ->
   PlanNodeRef ->
   NodeProgram ->
   StepMonad d (StepResult NodeProgram)
-runNodeProgram anchor ref = stepLoop maxNodeTransitionsPerFrame
+runNodeProgramLoop anchor ref pr = do
+  result <- stepLoop maxNodeTransitionsPerFrame pr
+  case result of
+    StepDone PlanCompleted program _ -> cleanupNodeProgram program >> pure result
+    StepDone PlanFailed program _ -> cleanupNodeProgram program >> pure result
+    StepDone (PlanNeedsPrerequisite uid) _ _ -> ensurePrerequisite uid >> pure result
+    StepNeed uid -> ensurePrerequisite uid >> pure result
+    _ -> pure result
  where
   stepLoop 0 program = do
     traceM . fmt $ "[plan][" +|| ref ||+ "] transition budget exhausted for this frame"
@@ -767,6 +727,7 @@ runPlanGraph = do
       resources = obsResources obs
   reserved <- agentGetReservedCost
   graph <- agentGet <&> (^. planGraphL)
+  traceM . show $ graph
   let refs = Map.keys (pgNodes graph)
   traceM . fmt $
     "==================== "
@@ -802,8 +763,8 @@ runPlanGraph = do
       Nothing -> pure ()
       Just node ->
         case pnStatus node of
-          NodeCompleted -> pure ()
-          NodeFailed -> pure ()
+          NodeCompleted -> void . traceM $ fmt ("[" +|| ref ||+ "][node] complete")
+          NodeFailed -> void . traceM $ fmt ("[" +|| ref ||+ "][node] failed")
           _ -> do
             let failedDependency =
                   any
@@ -814,6 +775,7 @@ runPlanGraph = do
                 anchorPosition = anchor >>= nodePosition . pnProgram
             if failedDependency
               then do
+                traceM "failed dependency"
                 when (pnStatus node == NodeActive) (cleanupNodeProgram (pnProgram node))
                 setNode node{pnDependencies = [], pnStatus = NodeFailed}
               else
@@ -823,9 +785,9 @@ runPlanGraph = do
                     let readyNode = node{pnDependencies = []}
                     case pnProgram node of
                       ProgramEmpty -> pure ()
-                      BuildStructure _ phase -> traceBuilderOrders ref phase
+                      BuildStructure uid phase -> traceBuilderOrders ref phase uid
                       TrainUnit _ _ -> pure ()
-                    result <- runNodeProgram anchorPosition ref (pnProgram readyNode)
+                    result <- runNodeProgramLoop anchorPosition ref (pnProgram readyNode)
                     let (program', status) =
                           case result of
                             StepBlock program -> (program, NodeActive)
@@ -836,29 +798,10 @@ runPlanGraph = do
                             StepDone PlanRunning program _ -> (program, NodeActive)
                             StepDone (PlanNeedsPrerequisite _) program _ -> (program, NodeActive)
                             StepNeed _ -> (pnProgram readyNode, NodeActive)
-                    case result of
-                      StepDone PlanCompleted program _ -> cleanupNodeProgram program
-                      StepDone PlanFailed program _ -> cleanupNodeProgram program
-                      StepDone (PlanNeedsPrerequisite uid) _ _ -> ensurePrerequisite uid
-                      StepNeed uid -> ensurePrerequisite uid
-                      _ -> pure ()
                     setNode readyNode{pnProgram = program', pnStatus = status}
 
   setNode node =
     agentModify (planGraphL %~ \graph -> graph{pgNodes = Map.insert (pnRef node) node (pgNodes graph)})
-
-  ensurePrerequisite uid = do
-    graph <- agentGet <&> (^. planGraphL)
-    let alreadyScheduled =
-          any
-            ( \node ->
-                pnStatus node `elem` [NodePending, NodeActive]
-                  && case pnProgram node of
-                    BuildStructure unitType _ -> unitType == uid
-                    _ -> False
-            )
-            (Map.elems (pgNodes graph))
-    unless alreadyScheduled (void (planBuild uid))
 
   pruneFinishedNodes graph =
     let referenced =

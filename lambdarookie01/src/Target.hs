@@ -7,7 +7,7 @@ import Units (Unit)
 data Target
   = TargetPos TilePos
   | TargetUnit Unit
-  deriving (Eq, Show)
+  deriving (Eq, Show, Ord)
 
 instance Spatial Target where
   toTilePos (TargetPos pos) = toTilePos pos

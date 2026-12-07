@@ -52,6 +52,7 @@ import Data.Maybe (listToMaybe)
 import Data.Ord (comparing)
 import Data.Set qualified as Set
 import Footprint (getFootprint)
+import PlanGraph (HasPlanGraph (..), PlanGraph (..))
 import SC2.Spatial (distantFromAll)
 import Target (Target (..))
 
@@ -116,45 +117,53 @@ findPlacementPos _ obs _ grid gridHeight uid = go pylons
         .| unitTypeC ProtossPylon
         .| mapTilePosC
 
-findFreeGeyser :: Observation -> Maybe Unit
-findFreeGeyser = listToMaybe . freeGeysers
+findFreeGeyser :: (HasObs d, HasPlanGraph d) => StepMonad d (Maybe Unit)
+findFreeGeyser = listToMaybe <$> freeGeysers
 
-findFreeGeyserNear :: Observation -> TilePos -> Maybe Unit
-findFreeGeyserNear obs origin =
-  listToMaybe
-    . sortBy (comparing (distSquaredI origin))
-    . filter (\geyser -> distSquaredI origin geyser <= 100)
-    $ freeGeysers obs
-
-freeGeysers :: Observation -> [Unit]
-freeGeysers obs =
-  runC $
-    obsUnitsC obs
-      .| filterC isGeyser
-      .| filterC (\u -> tilePos (u ^. #pos) `Set.notMember` assimilatorPositions)
-      .| filterC
-        ( \ug -> not (null nexuses) && 100 >= distSquaredI ug (minimumBy (comparing (distSquaredI ug)) nexuses)
-        )
- where
-  assimilatorPositions = Set.fromList $ runC $ unitsSelf obs .| unitTypeC ProtossAssimilator .| mapTilePosC
-  nexuses = runC $ unitsSelf obs .| unitTypeC ProtossNexus .| mapTilePosC
-
-findPlacementTarget :: (HasObs d, HasGrid d) => UnitTypeId -> StepMonad d (Maybe Target)
-findPlacementTarget uid = do
-  obs <- agentObs
-  grid <- agentGrid
-  si <- agentStatic
+findFreeGeyserNear :: (HasObs d, HasPlanGraph d) => TilePos -> StepMonad d (Maybe Unit)
+findFreeGeyserNear origin = do
+  geysers <- freeGeysers
   pure $
-    if uid == ProtossAssimilator
-      then TargetUnit <$> findFreeGeyser obs
-      else TargetPos <$> findPlacementPos si obs (expandsPos si) grid (heightMap si) uid
+    listToMaybe
+      . sortBy (comparing (distSquaredI origin))
+      . filter (\geyser -> distSquaredI origin geyser <= 100)
+      $ geysers
+
+freeGeysers :: (HasObs d, HasPlanGraph d) => StepMonad d [Unit]
+freeGeysers = do
+  obs <- agentObs
+  graphState <- agentGet
+  let reservedTargets = pgReservedTargets (graphState ^. planGraphL)
+      assimilatorPositions =
+        Set.fromList $ runC $ unitsSelf obs .| unitTypeC ProtossAssimilator .| mapTilePosC
+      nexuses = runC $ unitsSelf obs .| unitTypeC ProtossNexus .| mapTilePosC
+  pure $
+    runC $
+      obsUnitsC obs
+        .| filterC isGeyser
+        .| filterC (\u -> tilePos (u ^. #pos) `Set.notMember` assimilatorPositions)
+        .| filterC (\u -> TargetUnit u `Set.notMember` reservedTargets)
+        .| filterC
+          ( \ug -> not (null nexuses) && 100 >= distSquaredI ug (minimumBy (comparing (distSquaredI ug)) nexuses)
+          )
+
+findPlacementTarget :: (HasObs d, HasGrid d, HasPlanGraph d) => UnitTypeId -> StepMonad d (Maybe Target)
+findPlacementTarget uid
+  | uid == ProtossAssimilator = do
+      geyser <- findFreeGeyser
+      pure $ TargetUnit <$> geyser
+  | otherwise = do
+      obs <- agentObs
+      grid <- agentGrid
+      si <- agentStatic
+      pure $ TargetPos <$> findPlacementPos si obs (expandsPos si) grid (heightMap si) uid
 
 findPlacementTargetNear ::
-  (HasObs d, HasGrid d) => UnitTypeId -> TilePos -> StepMonad d (Maybe Target)
+  (HasObs d, HasGrid d, HasPlanGraph d) => UnitTypeId -> TilePos -> StepMonad d (Maybe Target)
 findPlacementTargetNear uid origin
   | uid == ProtossAssimilator = do
-      obs <- agentObs
-      pure $ TargetUnit <$> findFreeGeyserNear obs origin
+      geyser <- findFreeGeyserNear origin
+      pure $ TargetUnit <$> geyser
   | otherwise = do
       grid <- agentGrid
       si <- agentStatic
