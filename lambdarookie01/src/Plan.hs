@@ -384,10 +384,10 @@ triggerPhase AfterComplete = PhaseCompleted
 isPhaseReached :: IntentPhase -> NodeProgram -> Bool
 isPhaseReached PhaseIssued program =
   case program of
-    BuildStructure _ (BSIssued _ _ _ _) -> True
-    BuildStructure _ (BSAccepted _ _ _ _) -> True
+    BuildStructure _ (BSIssued{}) -> True
+    BuildStructure _ (BSAccepted{}) -> True
     BuildStructure _ BSMonitoring{} -> True
-    TrainUnit _ (TUGathering _ _) -> True
+    TrainUnit _ (TUGathering{}) -> True
     TrainUnit _ TUAwaitSpawn{} -> True
     _ -> False
 isPhaseReached PhaseSpawned program =
