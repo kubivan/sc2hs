@@ -402,7 +402,7 @@ commandMoveToTarget ::
   StepMonad d ()
 commandMoveToTarget builder target uid = do
   graph <- agentGet <&> (^. planGraphL)
-  let reservedTargets' = target `Set.insert` pgReservedTargets graph
+  let reservedTargets' = (uid, target) `Set.insert` pgReservedTargets graph
   agentModify (planGraphL .~ graph{pgReservedTargets = reservedTargets'})
   case target of
     TargetPos pos -> do

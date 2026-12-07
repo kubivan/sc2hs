@@ -20,6 +20,7 @@ import Observation
 import Proto.S2clientprotocol.Raw qualified as R
 import SC2.Grid
   ( Grid
+  , addMark
   , canPlaceBuilding
   , findPlacementPoint
   , findPlacementPointInRadius
@@ -117,6 +118,18 @@ findPlacementPos _ obs _ grid gridHeight uid = go pylons
         .| unitTypeC ProtossPylon
         .| mapTilePosC
 
+placementGridWithReservations :: (HasGrid d, HasPlanGraph d) => UnitTypeId -> StepMonad d Grid
+placementGridWithReservations uid = do
+  grid <- agentGrid
+  dynamicState <- agentGet
+  let reservedTargets =
+        [ pos
+        | (reservedUid, TargetPos pos) <- Set.toList $ pgReservedTargets (dynamicState ^. planGraphL)
+        , reservedUid == uid
+        ]
+      footprint = getFootprint uid
+  pure $ foldr (\pos currentGrid -> addMark currentGrid footprint pos) grid reservedTargets
+
 findFreeGeyser :: (HasObs d, HasPlanGraph d) => StepMonad d (Maybe Unit)
 findFreeGeyser = listToMaybe <$> freeGeysers
 
@@ -142,7 +155,7 @@ freeGeysers = do
       obsUnitsC obs
         .| filterC isGeyser
         .| filterC (\u -> tilePos (u ^. #pos) `Set.notMember` assimilatorPositions)
-        .| filterC (\u -> TargetUnit u `Set.notMember` reservedTargets)
+        .| filterC (\u -> (ProtossAssimilator, TargetUnit u) `Set.notMember` reservedTargets)
         .| filterC
           ( \ug -> not (null nexuses) && 100 >= distSquaredI ug (minimumBy (comparing (distSquaredI ug)) nexuses)
           )
@@ -154,7 +167,7 @@ findPlacementTarget uid
       pure $ TargetUnit <$> geyser
   | otherwise = do
       obs <- agentObs
-      grid <- agentGrid
+      grid <- placementGridWithReservations uid
       si <- agentStatic
       pure $ TargetPos <$> findPlacementPos si obs (expandsPos si) grid (heightMap si) uid
 
@@ -165,7 +178,7 @@ findPlacementTargetNear uid origin
       geyser <- findFreeGeyserNear origin
       pure $ TargetUnit <$> geyser
   | otherwise = do
-      grid <- agentGrid
+      grid <- placementGridWithReservations uid
       si <- agentStatic
       pure $
         TargetPos
