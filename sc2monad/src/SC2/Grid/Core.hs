@@ -138,12 +138,19 @@ addMark :: GridBase Char -> Footprint -> TilePos -> GridBase Char
 addMark grid (Footprint pixels) (cx, cy) =
   gridApply
     grid
-    [ (pos, mark)
+    [ (pos, newMark)
     | (x, y, mark) <- pixels
     , let pos = (cx + x, cy + y)
     , inBounds grid pos
-    , grid ! pos /= '#'
+    , let oldMark = grid ! pos
+    , let newMark = mergeMark oldMark mark
+    , oldMark /= newMark
     ]
+ where
+  mergeMark '#' _ = '#'
+  mergeMark 'c' _ = 'c'
+  mergeMark '.' m = m
+  mergeMark _ m = m
 
 removeMark :: GridBase Char -> Footprint -> TilePos -> GridBase Char
 removeMark grid (Footprint pixels) (cx, cy) = gridApply grid updates
