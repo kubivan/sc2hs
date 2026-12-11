@@ -79,6 +79,8 @@ visionDecayEmpty grid =
       , fogTileState =
           case grid Grid.! pos of
             ' ' -> FogTileUnknown
+            '.' -> FogTileUnknown
+            'c' -> FogTileBlocked
             '/' -> FogTileUnknown
             '#' -> FogTileBlocked
             c -> error $ fmt $ "!!! assert: invalid grid pixel: " +|| c ||+ ""
