@@ -57,8 +57,13 @@ gridDistances grid start = go (Seq.singleton start) (Map.singleton start 1)
   go Seq.Empty !distances = distances
   go (top Seq.:<| queue) !distances =
     let !distance = distances Map.! top
-        neighbors = filter (`Map.notMember` distances) (getAllNotSharpNeighbors grid top)
+        neighbors = filter (`Map.notMember` distances) $ filter canTransit (getAllNeighbors grid top)
         !distances' = foldl' (\acc pos -> Map.insert pos (distance + 1) acc) distances neighbors
+        -- if we start traversing from building ('c', '#') we can pass
+        canTransit neighbor
+          | grid !? top == Just '#' = True
+          | grid !? top == Just 'c' = True
+          | otherwise = grid !? neighbor /= Just '#'
      in go (queue Seq.>< Seq.fromList neighbors) distances'
 
 data GridBfsRes = GridBfsRes
