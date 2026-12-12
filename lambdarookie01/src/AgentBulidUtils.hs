@@ -88,11 +88,14 @@ pylonRadius = 6.5
 
 findPlacementPos ::
   StaticInfo -> Observation -> [TilePos] -> Grid -> Grid -> UnitTypeId -> Maybe TilePos
-findPlacementPos _ obs expands grid gridHeight ProtossNexus =
-  asum
-    [ findPlacementPointInRadius grid gridHeight (getFootprint ProtossNexus) p pylonRadius
+findPlacementPos _ obs expands _ _ ProtossNexus =
+  listToMaybe
+    [ p
     | p <- expands
-    , distantFromAll p 5 nexuses
+    , -- can place is redundant now: expand pos is already precalculated
+    -- , canPlaceBuilding grid gridHeight p (getFootprint ProtossNexus)
+    -- just to filter out first nexus, TODO: filter it during expand calculation
+    distantFromAll p 5 nexuses
     ]
  where
   nexuses = runC (unitsSelf obs .| unitTypeC ProtossNexus .| mapTilePosC)
@@ -136,11 +139,11 @@ findFreeGeyser = listToMaybe <$> freeGeysers
 findFreeGeyserNear :: (HasObs d, HasPlanGraph d) => TilePos -> StepMonad d (Maybe Unit)
 findFreeGeyserNear origin = do
   geysers <- freeGeysers
-  pure $
-    listToMaybe
+  pure
+    $ listToMaybe
       . sortBy (comparing (distSquaredI origin))
       . filter (\geyser -> distSquaredI origin geyser <= 100)
-      $ geysers
+    $ geysers
 
 freeGeysers :: (HasObs d, HasPlanGraph d) => StepMonad d [Unit]
 freeGeysers = do
@@ -160,7 +163,8 @@ freeGeysers = do
           ( \ug -> not (null nexuses) && 100 >= distSquaredI ug (minimumBy (comparing (distSquaredI ug)) nexuses)
           )
 
-findPlacementTarget :: (HasObs d, HasGrid d, HasPlanGraph d) => UnitTypeId -> StepMonad d (Maybe Target)
+findPlacementTarget ::
+  (HasObs d, HasGrid d, HasPlanGraph d) => UnitTypeId -> StepMonad d (Maybe Target)
 findPlacementTarget uid
   | uid == ProtossAssimilator = do
       geyser <- findFreeGeyser
