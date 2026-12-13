@@ -281,10 +281,25 @@ expectedCount uid = do
   let observed = length $ runC $ unitsSelf obs .| unitTypeC uid
   pure (observed + scheduled)
 
-releaseLandTarget :: (HasGrid d) => UnitTypeId -> Target -> StepMonad d ()
-releaseLandTarget uid (TargetPos pos) =
-  agentModifyGrid (\grid -> removeMark grid (getFootprint uid) pos)
-releaseLandTarget _ (TargetUnit _) = pure ()
+-- releaseLandTarget :: (HasGrid d) => UnitTypeId -> Target -> StepMonad d ()
+-- releaseLandTarget uid (TargetPos pos) =
+--   agentModifyGrid (\grid -> removeMark grid (getFootprint uid) pos)
+-- releaseLandTarget _ (TargetUnit _) = pure ()
+
+reserveLandForTarget :: (HasPlanGraph d) => UnitTypeId -> Target -> StepMonad d ()
+reserveLandForTarget uid target = do
+  traceM $ "[plan] reserve target " ++ show (uid, target)
+  graph <- agentGet <&> (^. planGraphL)
+  let reservedTargets' = (uid, target) `Set.insert` pgReservedTargets graph
+  traceM $ "[plan] currently reserved " ++ show (reservedTargets')
+  agentModify (planGraphL .~ graph{pgReservedTargets = reservedTargets'})
+
+releaseReservedTarget :: (HasPlanGraph d) => UnitTypeId -> Target -> StepMonad d ()
+releaseReservedTarget uid target = do
+  traceM $ "[plan] release target " ++ show (uid, target)
+  graph <- agentGet <&> (^. planGraphL)
+  let reservedTargets' = (uid, target) `Set.delete` pgReservedTargets graph
+  agentModify (planGraphL .~ graph{pgReservedTargets = reservedTargets'})
 
 cleanupNodeProgram :: (HasGrid d, HasPlanGraph d) => NodeProgram -> StepMonad d ()
 cleanupNodeProgram ProgramEmpty = pure ()
@@ -293,12 +308,17 @@ cleanupNodeProgram (BuildStructure uid phase) =
     BSReserving -> pure ()
     BSWaitResources cost -> agentModifyReservedCost (+ cost)
     BSGathering cost -> agentModifyReservedCost (+ cost)
-    BSMove cost _ _ _ -> agentModifyReservedCost (+ cost)
+    BSMove cost _ target _ -> do
+      agentModifyReservedCost (+ cost)
+      releaseReservedTarget uid target
     BSIssued cost _ target _ -> do
       agentModifyReservedCost (+ cost)
-      releaseLandTarget uid target
-    BSAccepted _ target _ _ -> releaseLandTarget uid target
-    BSMonitoring _ _ -> pure ()
+
+      releaseReservedTarget uid target
+    BSAccepted _ target _ _ -> do
+      releaseReservedTarget uid target
+    BSMonitoring _ target -> do
+      releaseReservedTarget uid target
 cleanupNodeProgram (TrainUnit _ phase) =
   case phase of
     TUWaiting _ -> pure ()
@@ -401,9 +421,6 @@ commandMoveToTarget ::
   UnitTypeId ->
   StepMonad d ()
 commandMoveToTarget builder target uid = do
-  graph <- agentGet <&> (^. planGraphL)
-  let reservedTargets' = (uid, target) `Set.insert` pgReservedTargets graph
-  agentModify (planGraphL .~ graph{pgReservedTargets = reservedTargets'})
   case target of
     TargetPos pos -> do
       -- agentModifyGrid (\grid -> addMark grid (getFootprint uid) pos)
@@ -542,6 +559,7 @@ tickBuildPhase iid uid placementAnchor currentPhase =
                   (findPlacementTarget uid)
                   (findPlacementTargetNear uid)
                   placementAnchor
+              traceM ("[plan][gathering] placement for " ++ show uid ++ " : " ++ show placement)
               expectingPylonSupport <- expectingPylons
               case placement of
                 Nothing ->
@@ -552,6 +570,7 @@ tickBuildPhase iid uid placementAnchor currentPhase =
                         then retryNextFrame
                         else stepNeedResult ProtossPylon
                 Just target -> do
+                  reserveLandForTarget uid target
                   commandMoveToTarget builder target uid
                   frame <- (^. #gameLoop) <$> agentObs
                   goNextFrame (BSMove reserved (builder ^. #tag) target frame)
@@ -561,11 +580,15 @@ tickBuildPhase iid uid placementAnchor currentPhase =
           let timedOut = buildPhaseTimedOut frame startFrame 0
               distToTarget = maybe 999999 (`distManhattan` target) mbBuilder
               advanceIssuedPhase
-                | isNothing mbBuilder = stepDoneResult currentPhase PlanFailed Nothing
-                | distToTarget < 5 = do
+                | isNothing mbBuilder = do
+                    traceM ("[error]: missing builder " ++ show mbBuilder)
+                    stepDoneResult currentPhase PlanFailed Nothing
+                | distToTarget < 20 = do
+                    traceM $ "issue build command" ++ show uid ++ " " ++ show target
                     commandBuild (fromJust mbBuilder) uid target
                     goNextFrame (BSIssued reserved builder target frame)
-                | timedOut = stepDoneResult currentPhase PlanFailed Nothing
+                | timedOut =
+                    traceM ("[error]: timeout " ++ show mbBuilder) >> stepDoneResult currentPhase PlanFailed Nothing
                 | otherwise = retryNextFrame
           advanceIssuedPhase
         BSIssued reserved builder target startFrame -> do
@@ -775,7 +798,7 @@ runPlanGraph = do
                 anchorPosition = anchor >>= nodePosition . pnProgram
             if failedDependency
               then do
-                traceM "failed dependency"
+                traceM "[plan][error] failed dependency"
                 when (pnStatus node == NodeActive) (cleanupNodeProgram (pnProgram node))
                 setNode node{pnDependencies = [], pnStatus = NodeFailed}
               else
