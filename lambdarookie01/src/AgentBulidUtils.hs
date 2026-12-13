@@ -24,6 +24,7 @@ import SC2.Grid
   , canPlaceBuilding
   , findPlacementPoint
   , findPlacementPointInRadius
+  , gridPlace
   )
 import SC2.Ids.AbilityId
 import SC2.Ids.UnitTypeId
@@ -126,12 +127,10 @@ placementGridWithReservations uid = do
   grid <- agentGrid
   dynamicState <- agentGet
   let reservedTargets =
-        [ pos
+        [ (pos, reservedUid)
         | (reservedUid, TargetPos pos) <- Set.toList $ pgReservedTargets (dynamicState ^. planGraphL)
-        , reservedUid == uid
         ]
-      footprint = getFootprint uid
-  pure $ foldr (\pos currentGrid -> addMark currentGrid footprint pos) grid reservedTargets
+  pure $ foldr (\(pos, ruid) currentGrid -> gridPlace currentGrid ruid pos) grid reservedTargets
 
 findFreeGeyser :: (HasObs d, HasPlanGraph d) => StepMonad d (Maybe Unit)
 findFreeGeyser = listToMaybe <$> freeGeysers
