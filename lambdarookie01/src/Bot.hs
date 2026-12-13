@@ -91,7 +91,7 @@ import Data.Word (Word32)
 import Debug.Trace (trace, traceM)
 import Fmt (fmt, (+||), (||+))
 import Fmt qualified
-import Lens.Micro ((^.))
+import Lens.Micro ((.~), (^.))
 import Lens.Micro.Extras (view)
 import Proto.S2clientprotocol.Error qualified as E
 import StepMonadUtils (agentUnitCost, siUnitRange, withObs)
@@ -99,7 +99,9 @@ import System.Random (newStdGen)
 
 import ArmyHeatMap
 import Control.Concurrent.STM
+import Data.ProtoLens.Message (defMessage)
 import Istar
+import Proto.S2clientprotocol.Common_Fields qualified as C
 import Proto.S2clientprotocol.Raw (DisplayType (..))
 import ResourceFlow
   ( CostRate (..)
@@ -394,6 +396,13 @@ debugUnitPos = do
   debugTexts
     [ (fmt $ "heat:  " +|| gridPixel heatMap (tilePos . view #pos $ c) ||+ "", c ^. #pos)
     | c <- runC $ unitsSelf obs
+    ]
+
+  let zLevel = defMessage & C.x .~ 0 & C.y .~ 0 & C.z .~ (1 + 10)
+  si <- agentStatic
+  debugTexts
+    [ (fmt $ "Expand:  " +|| e ||+ "", (toPoint3D . toPoint2D $ e) + zLevel)
+    | e <- expandsPos si
     ]
 
 debugSquads :: StepMonad BotDynamicState ()
@@ -756,6 +765,8 @@ instance Agent BotAgent where
     startChokeWorker env gridPathingClean (tilePos nexusPos) enemyStart
     atomically $ writeTQueue (chokeQueue env) ()
 
+    traceM $ "+++ EXPANDPOSITIONS: " ++ show expands
+    traceM $ "+++ EXPANDDIST: " ++ show expansionDistances
     traceM "create ds"
     dynamicState <- makeDynamicState obsRaw grid
     traceM "created ds"
