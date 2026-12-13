@@ -38,7 +38,7 @@ data BuildStructurePhase
   | BSMove Cost UnitTag Target Word32
   | BSIssued Cost UnitTag Target Word32
   | -- builder, unit, startFrame, distance
-    BSAccepted UnitTag Target Word32 Word32
+    BSAccepted UnitTag Target Word32 Int
   | BSMonitoring UnitTag Target
   deriving (Show)
 

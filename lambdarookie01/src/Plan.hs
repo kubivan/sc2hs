@@ -511,11 +511,11 @@ expectingPylons = do
               .| filterC (unitHasOrder PROTOSSBUILDPYLON)
   pure (pylonsInProgress || pylonsOrdered)
 
-buildPhaseTimedOut :: Word32 -> Word32 -> Word32 -> Bool
+buildPhaseTimedOut :: Word32 -> Word32 -> Int -> Bool
 buildPhaseTimedOut now startedAt distance =
   now >= startedAt
     -- TODO: naive penalty add some time to reach the target
-    && now - startedAt > buildStartTimeoutFrames + distance * 5
+    && now - startedAt > buildStartTimeoutFrames + (fromIntegral distance * 10)
 
 liftTrainStepResult :: UnitTypeId -> TrainPhaseStepResult -> IntentStepResult
 liftTrainStepResult = liftLeafStepResult TrainUnit
@@ -577,13 +577,13 @@ tickBuildPhase iid uid placementAnchor currentPhase =
         BSMove reserved builder target startFrame -> do
           frame <- (^. #gameLoop) <$> agentObs
           mbBuilder <- (`getUnit` builder) <$> agentObs
-          let timedOut = buildPhaseTimedOut frame startFrame 0
-              distToTarget = maybe 999999 (`distManhattan` target) mbBuilder
+          let mbDistToTarget = distManhattan target <$> mbBuilder
+              timedOut = maybe False (buildPhaseTimedOut frame startFrame) mbDistToTarget
               advanceIssuedPhase
                 | isNothing mbBuilder = do
                     traceM ("[error]: missing builder " ++ show mbBuilder)
                     stepDoneResult currentPhase PlanFailed Nothing
-                | distToTarget < 20 = do
+                | maybe False (< 20) mbDistToTarget = do
                     traceM $ "issue build command" ++ show uid ++ " " ++ show target
                     commandBuild (fromJust mbBuilder) uid target
                     goNextFrame (BSIssued reserved builder target frame)
@@ -597,7 +597,8 @@ tickBuildPhase iid uid placementAnchor currentPhase =
           frame <- (^. #gameLoop) <$> agentObs
           let ability = unitToAbility (unitTraits si) uid
               mbBuilder = getUnit obs builder
-              timedOut = buildPhaseTimedOut frame startFrame 0
+              mbDistToTarget = distManhattan target <$> mbBuilder
+              timedOut = maybe False (buildPhaseTimedOut frame startFrame) mbDistToTarget
           started <- targetInProgress target uid
           let advanceIssuedPhase
                 | started = startMonitoring reserved builder target
@@ -613,9 +614,8 @@ tickBuildPhase iid uid placementAnchor currentPhase =
                         ||+ " frame="
                         +|| frame
                         ||+ ""
-                    let distToTarget = distManhattan (fromJust mbBuilder) target
                     agentModifyReservedCost (+ reserved)
-                    goNextFrame (BSAccepted builder target frame (fromIntegral distToTarget))
+                    goNextFrame (BSAccepted builder target frame (fromJust mbDistToTarget))
                 | timedOut = stepDoneResult currentPhase PlanFailed Nothing
                 | otherwise = retryNextFrame
           advanceIssuedPhase
