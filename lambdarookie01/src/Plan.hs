@@ -714,12 +714,15 @@ tickTrainPhase _ uid currentPhase =
                   command [SelfCommand ability [executor]]
                   agentModifyReservedCost (+ reserved)
                   goNextFrame (TUAwaitSpawn tag targetCount)
-        TUAwaitSpawn _ targetCount -> do
+        TUAwaitSpawn producerTag targetCount -> do
           obs <- agentObs
           let currentCount = length (runC (unitsSelf obs .| unitTypeC uid))
-          if currentCount >= targetCount
-            then stepDoneResult currentPhase PlanCompleted Nothing
-            else retryNextFrame
+              producerDestroyed = null . runC $ unitsSelf obs .| filterC (\x -> x ^. #tag == producerTag)
+              nextStep
+                | producerDestroyed = stepDoneResult currentPhase PlanFailed Nothing
+                | currentCount >= targetCount = stepDoneResult currentPhase PlanCompleted Nothing
+                | otherwise = retryNextFrame
+          nextStep
 
 tickProgram ::
   (HasObs d, HasGrid d, HasPlanGraph d) =>
