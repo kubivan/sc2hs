@@ -36,6 +36,7 @@ import StepMonadUtils (unitCost)
 import Units
   ( Unit
   , UnitOrder
+  , closestC
   , isAssimilator
   , isGeyser
   , isMineral
@@ -47,6 +48,7 @@ import Units
 import Utils
 
 import Conduit (filterC, mapC, (.|))
+import Data.Conduit (runConduitPure)
 import Data.Foldable (minimumBy)
 import Data.Foldable.Extra (asum)
 import Data.List (find, sortBy)
@@ -70,15 +72,19 @@ actionCostSafe si act = unitCost (unitTraits si) <$> (abilityToUnitSafe (unitTra
 actionsCost :: StaticInfo -> [Action] -> Cost
 actionsCost si xs = sum $ actionCost si <$> xs
 
-agentFindBuilder :: (HasObs d) => StepMonad d (Maybe Unit)
-agentFindBuilder = findBuilder <$> agentObs
+agentFindBuilder :: (HasObs d) => Target -> StepMonad d (Maybe Unit)
+agentFindBuilder target = findBuilder <$> agentObs <*> pure target
 
-findBuilder :: Observation -> Maybe Unit
-findBuilder obs =
-  find availableProbe (runC $ unitsSelf obs .| unitTypeC ProtossProbe)
+findBuilder :: Observation -> Target -> Maybe Unit
+findBuilder obs target =
+  runConduitPure $
+    unitsSelf obs
+      .| unitTypeC ProtossProbe
+      .| filterC isAvailable
+      .| closestC target
  where
-  availableProbe :: Unit -> Bool
-  availableProbe unit =
+  isAvailable :: Unit -> Bool
+  isAvailable unit =
     Prelude.null (unit ^. #orders)
       || ( length (unit ^. #orders) == 1
              && HARVESTGATHERPROBE `elem` map (toEnum' . (^. #abilityId)) (unit ^. #orders)

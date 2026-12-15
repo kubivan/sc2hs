@@ -562,15 +562,16 @@ tickBuildPhase iid uid placementAnchor currentPhase =
             then retryNextFrame
             else goNextTick (BSGathering reserved)
         BSGathering reserved -> do
-          mbBuilder <- agentFindBuilder
+          -- TODO: organize as goNextFrame = | guards
+          placement <-
+            maybe
+              (findPlacementTarget uid)
+              (findPlacementTargetNear uid)
+              placementAnchor
+          mbBuilder <- maybe (pure Nothing) agentFindBuilder placement
           case mbBuilder of
             Nothing -> retryNextFrame
             Just builder -> do
-              placement <-
-                maybe
-                  (findPlacementTarget uid)
-                  (findPlacementTargetNear uid)
-                  placementAnchor
               traceM ("[plan][gathering] placement for " ++ show uid ++ " : " ++ show placement)
               expectingPylonSupport <- expectingPylons
               case placement of
