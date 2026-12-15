@@ -1,13 +1,18 @@
-module Target (Target (..)) where
+module Target (Target (..), isTargetVisible) where
 
+import Lens.Micro ((^.))
+import Proto.S2clientprotocol.Raw
 import SC2.Spatial (Spatial (..))
 import SC2.TilePos (TilePos)
-import Units (Unit)
 
 data Target
   = TargetPos TilePos
   | TargetUnit Unit
   deriving (Eq, Show, Ord)
+
+isTargetVisible :: Target -> Bool
+isTargetVisible (TargetPos _) = False
+isTargetVisible (TargetUnit u) = u ^. #displayType == Visible
 
 instance Spatial Target where
   toTilePos (TargetPos pos) = toTilePos pos

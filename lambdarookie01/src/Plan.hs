@@ -40,7 +40,7 @@ import Control.Monad.State.Strict (StateT, lift, modify', runStateT)
 import Data.Functor ((<&>))
 import Data.HashMap.Strict qualified as HashMap
 import Data.Map qualified as Map
-import Data.Maybe (fromJust, isJust, isNothing, listToMaybe, maybeToList)
+import Data.Maybe (fromJust, fromMaybe, isJust, isNothing, listToMaybe, maybeToList)
 import Data.Set qualified as Set
 import Data.Word (Word32)
 import Debug.Trace (trace, traceM)
@@ -53,6 +53,7 @@ import Observation
   ( Cost (..)
   , getUnit
   , obsResources
+  , obsUnitsC
   , unitsSelf
   )
 import PlanGraph
@@ -70,7 +71,7 @@ import SC2.TilePos
 import StepMonad
 import StepMonadUtils (abilityAvailableForUnit, agentUnitCost)
 import Target (Target (..))
-import Units (Unit, runC, unitIdleC, unitOrders, unitTypeC)
+import Units (Unit, fromEnum', runC, toEnum', unitIdleC, unitOrders, unitTypeC)
 
 data IntentPhase
   = PhaseIssued
@@ -300,6 +301,17 @@ releaseReservedTarget uid target = do
   graph <- agentGet <&> (^. planGraphL)
   let reservedTargets' = (uid, target) `Set.delete` pgReservedTargets graph
   agentModify (planGraphL .~ graph{pgReservedTargets = reservedTargets'})
+
+updateTarget :: (HasObs d) => Target -> StepMonad d Target
+updateTarget (TargetUnit u) = do
+  obs <- agentObs
+  let target' =
+        listToMaybe . runC $
+          obsUnitsC obs
+            .| unitTypeC (toEnum' $ u ^. #unitType :: UnitTypeId)
+            .| filterC (\x -> tilePos x == tilePos u)
+  pure . TargetUnit . fromMaybe u $ target'
+updateTarget t@(TargetPos{}) = pure t
 
 cleanupNodeProgram :: (HasGrid d, HasPlanGraph d) => NodeProgram -> StepMonad d ()
 cleanupNodeProgram ProgramEmpty = pure ()
@@ -577,14 +589,16 @@ tickBuildPhase iid uid placementAnchor currentPhase =
         BSMove reserved builder target startFrame -> do
           frame <- (^. #gameLoop) <$> agentObs
           mbBuilder <- (`getUnit` builder) <$> agentObs
+          -- updating the target, so geyser snapshots (from fog of war) are replaced with actual units
+          target <- updateTarget target
           let mbDistToTarget = distManhattan target <$> mbBuilder
               timedOut = maybe False (buildPhaseTimedOut frame startFrame) mbDistToTarget
               advanceIssuedPhase
                 | isNothing mbBuilder = do
                     traceM ("[error]: missing builder " ++ show mbBuilder)
                     stepDoneResult currentPhase PlanFailed Nothing
-                | maybe False (< 20) mbDistToTarget = do
-                    traceM $ "issue build command" ++ show uid ++ " " ++ show target
+                | maybe False (< 5) mbDistToTarget = do
+                    traceM $ "[plan] target reached. issue build command" ++ show uid ++ " " ++ show target
                     commandBuild (fromJust mbBuilder) uid target
                     goNextFrame (BSIssued reserved builder target frame)
                 | timedOut =
