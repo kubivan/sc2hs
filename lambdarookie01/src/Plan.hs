@@ -461,10 +461,10 @@ traceBuilderOrders iid phase uid =
     case getUnit obs builder of
       Nothing ->
         traceM . fmt $
-          "[builder-orders][" +|| iid ||+ "] " +|| uid ||+ " builder missing: " +|| builder ||+ ""
+          "[plan][builder-orders][" +|| iid ||+ "] " +|| uid ||+ " builder missing: " +|| builder ||+ ""
       Just unit ->
         traceM . fmt $
-          "[builder-orders]["
+          "[plan][builder-orders]["
             +|| iid
             ||+ "]"
             +|| uid
@@ -486,7 +486,7 @@ targetInProgress target uid = do
                 let dist = distSquaredI (x ^. #pos) target
                  in trace
                       ( fmt $
-                          "[targetInProgress] unit pos: "
+                          "[plan][targetInProgress] unit pos: "
                             +|| (x ^. #pos)
                             ||+ ", target: "
                             +|| target
@@ -595,14 +595,15 @@ tickBuildPhase iid uid placementAnchor currentPhase =
               timedOut = maybe False (buildPhaseTimedOut frame startFrame) mbDistToTarget
               advanceIssuedPhase
                 | isNothing mbBuilder = do
-                    traceM ("[error]: missing builder " ++ show mbBuilder)
+                    traceM ("[plan][error]: missing builder for " ++ show target)
                     stepDoneResult currentPhase PlanFailed Nothing
                 | maybe False (< 5) mbDistToTarget = do
                     traceM $ "[plan] target reached. issue build command" ++ show uid ++ " " ++ show target
                     commandBuild (fromJust mbBuilder) uid target
                     goNextFrame (BSIssued reserved builder target frame)
                 | timedOut =
-                    traceM ("[error]: timeout " ++ show mbBuilder) >> stepDoneResult currentPhase PlanFailed Nothing
+                    traceM ("[error]: timeout for " ++ show (target, mbBuilder))
+                      >> stepDoneResult currentPhase PlanFailed Nothing
                 | otherwise = retryNextFrame
           advanceIssuedPhase
         BSIssued reserved builder target startFrame -> do
@@ -800,8 +801,8 @@ runPlanGraph = do
       Nothing -> pure ()
       Just node ->
         case pnStatus node of
-          NodeCompleted -> void . traceM $ fmt ("[" +|| ref ||+ "][node] complete")
-          NodeFailed -> void . traceM $ fmt ("[" +|| ref ||+ "][node] failed")
+          NodeCompleted -> void . traceM $ fmt ("[plan][" +|| node ||+ "][node] complete")
+          NodeFailed -> void . traceM $ fmt ("[plan][error][" +|| node ||+ "][node] failed")
           _ -> do
             let failedDependency =
                   any
@@ -812,7 +813,8 @@ runPlanGraph = do
                 anchorPosition = anchor >>= nodePosition . pnProgram
             if failedDependency
               then do
-                traceM "[plan][error] failed dependency"
+                traceM $ "[plan][error] failed dependency in node " ++ show node
+                traceM $ "[plan][error] the status is " ++ show (pnStatus node)
                 when (pnStatus node == NodeActive) (cleanupNodeProgram (pnProgram node))
                 setNode node{pnDependencies = [], pnStatus = NodeFailed}
               else
