@@ -127,13 +127,12 @@ mapTilePosC = mapC (^. PR.pos) .| mapC tilePos
 -- runC :: a -> [Unit]
 runC x = runConduitPure (x .| sinkList)
 
-closestC :: (Monad m) => Unit -> ConduitT Unit Void m (Maybe Unit)
+closestC :: (Monad m, Spatial a) => a -> ConduitT Unit Void m (Maybe Unit)
 closestC to = await >>= foldlC (\mu u -> closest <$> mu <*> pure u)
  where
-  toPos = to ^. PR.pos
   closest a b =
-    if distSquaredI a toPos
-      < distSquaredI b toPos
+    if distSquaredI a to
+      < distSquaredI b to
       then a
       else b
 
