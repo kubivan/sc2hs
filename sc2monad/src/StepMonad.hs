@@ -61,10 +61,8 @@ import Fmt (fmt, (+||), (||+))
 import Lens.Micro (Lens', (%~), (^.))
 
 obsApplyAction :: Action -> Observation -> Observation
-obsApplyAction a obs = foldl (\obsAcc u -> addOrder (u ^. #tag) ability obsAcc) obs units
- where
-  units = getExecutors a
-  ability = getCmd a
+obsApplyAction act obs =
+  foldl (\obsAcc u -> addOrder (u ^. #tag) act obsAcc) obs (getExecutors act)
 
 command :: (HasObs d) => [Action] -> StepMonad d ()
 command acts = unless (null acts) $ do

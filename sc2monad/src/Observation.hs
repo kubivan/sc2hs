@@ -27,7 +27,7 @@ module Observation
   )
 where
 
-import Actions (UnitTag)
+import Actions (Action (..), UnitTag)
 import Footprint
 import SC2.Grid
 import SC2.Grid.Algo
@@ -51,19 +51,40 @@ import Lens.Micro
 import Lens.Micro.Extras (view)
 import Safe (headMay)
 
+import Lens.Micro ((^.))
+import SC2.Proto.Data (Point, Point2D, Unit)
+
 type Observation = Proto.Observation
 
-addOrder :: UnitTag -> AbilityId -> Observation -> Observation
-addOrder unitTag ability obs =
+addOrder :: UnitTag -> Action -> Observation -> Observation
+addOrder unitTag act obs =
   obs
     & #rawData
     . Proto.units
     . traverse
     . filtered (\unit -> unit ^. #tag == unitTag)
     . #orders
-    %~ (order :) -- TODO: append order to the end?
+    %~ (order act :) -- TODO: append order to the end?
  where
-  order = defMessage & #abilityId .~ fromEnum' ability & #progress .~ -1 -- TODO: add target & progress
+  order :: Action -> UnitOrder
+  order (PointCommand ability _ targetPoint) =
+    defMessage
+      & #abilityId
+      .~ fromEnum' ability
+      & #targetWorldSpacePos
+      .~ toPoint3D targetPoint -- TODO: in actions, it somehow works without conversion
+      & #progress
+      .~ -1
+  order (UnitCommand ability _ targetUnit) =
+    defMessage
+      & #abilityId
+      .~ fromEnum' ability
+      & #targetUnitTag
+      .~ (targetUnit ^. #tag)
+      & #progress
+      .~ -1
+  order (SelfCommand ability _) = defMessage & #abilityId .~ fromEnum' ability & #progress .~ -1
+
 
 addUnit :: UnitTypeId -> Observation -> Observation
 addUnit unitType obs =
