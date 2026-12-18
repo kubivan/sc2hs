@@ -1,5 +1,5 @@
 name: sc2api
-version: 0.5.0.0
+version: 0.5.1.0
 synopsis: Low-level StarCraft II bot API - minimal interface for bot implementation
 license: MIT
 category: Game

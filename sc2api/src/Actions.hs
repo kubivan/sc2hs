@@ -43,24 +43,26 @@ data Action
     PointCommand AbilityId [Unit] Point2D
   | UnitCommand AbilityId [Unit] Unit
   | SelfCommand AbilityId [Unit]
+  | -- | Regular action `aborts` orders, queued - appeds to to the tail 
+    Queued Action
   deriving (Show)
 
 getExecutors :: Action -> [Unit]
 getExecutors (UnitCommand _ us _) = us
 getExecutors (SelfCommand _ us) = us
 getExecutors (PointCommand _ us _) = us
+getExecutors (Queued action) = getExecutors action
 
 getCmd :: Action -> AbilityId
 getCmd (UnitCommand a _ _) = a
 getCmd (SelfCommand a _) = a
 getCmd (PointCommand a _ _) = a
+getCmd (Queued action) = getCmd action
 
 getTarget :: Action -> Point2D
 getTarget (PointCommand _ _ t) = t
-getTarget (UnitCommand _ _ t) = toPoint2D tPos
- where
-  tPos :: Point
-  tPos = t ^. #pos
+getTarget (UnitCommand _ _ t) = toPoint2D (t ^. #pos)
+getTarget (Queued action) = getTarget action
 
 -- // Display debug text on screen.
 -- message DebugText {
@@ -98,55 +100,65 @@ toChatAction msg = defMessage & #actionChat .~ chat
   chat =
     defMessage
       & #message -- cut the message because there is a limit
-        .~ Data.Text.take 128 msg -- TODO: investigate exact limit
+      .~ Data.Text.take 128 msg -- TODO: investigate exact limit
 
 toAction :: Action -> Proto.Action
-toAction (PointCommand ability us target) =
+toAction = toActionWithQueue False
+
+toActionWithQueue :: Bool -> Action -> Proto.Action
+toActionWithQueue _ (Queued action) = toActionWithQueue True action
+toActionWithQueue queueCommand (PointCommand ability us target) =
   defMessage
     & #actionRaw
-      .~ attackRaw
+    .~ attackRaw
  where
   attackRaw =
     defMessage
       & #unitCommand
-        .~ attactCommand
+      .~ attactCommand
   attactCommand =
     defMessage
       & #abilityId
-        .~ fromIntegral (fromEnum ability)
+      .~ fromIntegral (fromEnum ability)
       & #targetWorldSpacePos
-        .~ target
+      .~ target
       & #unitTags
-        .~ [u ^. #tag | u <- us]
-toAction (UnitCommand ability us target) =
+      .~ [u ^. #tag | u <- us]
+      & #queueCommand
+      .~ queueCommand
+toActionWithQueue queueCommand (UnitCommand ability us target) =
   defMessage
     & #actionRaw
-      .~ attackRaw
+    .~ attackRaw
  where
   attackRaw =
     defMessage
       & #unitCommand
-        .~ attactCommand
+      .~ attactCommand
   attactCommand =
     defMessage
       & #abilityId
-        .~ fromIntegral (fromEnum ability)
+      .~ fromIntegral (fromEnum ability)
       & #targetUnitTag
-        .~ (target ^. #tag)
+      .~ (target ^. #tag)
       & #unitTags
-        .~ [u ^. #tag | u <- us]
-toAction (SelfCommand ability us) =
+      .~ [u ^. #tag | u <- us]
+      & #queueCommand
+      .~ queueCommand
+toActionWithQueue queueCommand (SelfCommand ability us) =
   defMessage
     & #actionRaw
-      .~ attackRaw
+    .~ attackRaw
  where
   attackRaw =
     defMessage
       & #unitCommand
-        .~ attactCommand
+      .~ attactCommand
   attactCommand =
     defMessage
       & #abilityId
-        .~ fromIntegral (fromEnum ability)
+      .~ fromIntegral (fromEnum ability)
       & #unitTags
-        .~ [u ^. #tag | u <- us]
+      .~ [u ^. #tag | u <- us]
+      & #queueCommand
+      .~ queueCommand

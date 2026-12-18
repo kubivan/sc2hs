@@ -25,23 +25,26 @@ module SC2.Proto.Requests
   ) where
 
 import Actions
-  ( Action
+  ( Action (..)
   , ChatMsg
   , DebugCommand
+  , getExecutors
   , toAction
   , toChatAction
   , toDebug
   )
 import Agent (Agent (agentRace))
 import SC2.Launcher.Participant
-import SC2.Proto.Data
+import SC2.Proto.Data hiding (Action)
+import SC2.Proto.Data qualified as Proto
 
 import Conduit
 import Control.Exception
 import Data.ByteString qualified as BS
+import Data.List (foldl', partition)
 import Data.ProtoLens (decodeMessage, defMessage, encodeMessage)
 import Data.ProtoLens.Labels ()
-import Data.Text
+import Data.Set qualified as Set
 import GHC.Int (Int32)
 import GHC.Word (Word64)
 import Lens.Micro ((&), (.~), (^.))
@@ -126,9 +129,9 @@ requestPing :: A.Request
 requestPing =
   defMessage
     & #ping
-      .~ defMessage
+    .~ defMessage
     & #id
-      .~ 123
+    .~ 123
 
 requestCreateGame :: Map -> [Participant] -> A.Request
 requestCreateGame lm@(LocalMap m d) participants = defMessage & #createGame .~ mods defMessage
@@ -237,7 +240,7 @@ requestAction :: [Actions.Action] -> [Actions.ChatMsg] -> A.Request
 requestAction acts chats =
   defMessage
     & #action
-      .~ ((defMessage & #actions .~ ((toAction <$> acts) ++ (toChatAction <$> chats))) :: A.RequestAction)
+    .~ ((defMessage & #actions .~ ((toAction <$> acts) ++ (toChatAction <$> chats))) :: A.RequestAction)
 
 requestDebug :: [Actions.DebugCommand] -> A.Request
 requestDebug acts = defMessage & #debug .~ ((defMessage & #debug .~ (toDebug <$> acts)) :: A.RequestDebug)
@@ -249,18 +252,18 @@ requestData :: A.Request
 requestData =
   defMessage
     & #data'
-      .~ ( defMessage
-             & #abilityId
-               .~ True
-             & #unitTypeId
-               .~ True
-             & #upgradeId
-               .~ True
-             & #buffId
-               .~ False
-             & #effectId
-               .~ True
-         )
+    .~ ( defMessage
+           & #abilityId
+           .~ True
+           & #unitTypeId
+           .~ True
+           & #upgradeId
+           .~ True
+           & #buffId
+           .~ False
+           & #effectId
+           .~ True
+       )
 
 -- TODO: add ignoreResourceRequirements param
 requestUnitAbilities :: A.Observation -> A.Request
