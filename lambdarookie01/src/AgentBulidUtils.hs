@@ -156,6 +156,7 @@ findPlacementPos _ obs _ grid gridHeight uid = go pylons
     runC $
       unitsSelf obs
         .| unitTypeC ProtossPylon
+        .| filterC (\u -> u ^. #buildProgress == 1)
         .| mapTilePosC
 
 placementGridWithReservations :: (HasGrid d, HasPlanGraph d) => StepMonad d Grid
