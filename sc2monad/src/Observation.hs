@@ -64,9 +64,17 @@ addOrder unitTag act obs =
     . traverse
     . filtered (\unit -> unit ^. #tag == unitTag)
     . #orders
-    %~ (order act :) -- TODO: append order to the end?
+    %~ addSimulatedOrder
  where
+  addSimulatedOrder orders
+    | isQueued act || any (\existing -> existing ^. #progress < 0) orders = orders ++ [order act]
+    | otherwise = [order act]
+
+  isQueued (Queued _) = True
+  isQueued _ = False
+
   order :: Action -> UnitOrder
+  order (Queued action) = order action
   order (PointCommand ability _ targetPoint) =
     defMessage
       & #abilityId
@@ -84,7 +92,6 @@ addOrder unitTag act obs =
       & #progress
       .~ -1
   order (SelfCommand ability _) = defMessage & #abilityId .~ fromEnum' ability & #progress .~ -1
-
 
 addUnit :: UnitTypeId -> Observation -> Observation
 addUnit unitType obs =
