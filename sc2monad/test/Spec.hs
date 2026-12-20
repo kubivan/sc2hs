@@ -53,6 +53,7 @@ import qualified Data.Set as Set
 import Control.Monad (msum)
 
 import TestGrid (gridUnitTests)
+import TestActionQueue (actionQueueTests)
 import TestObservation (observationUnitTests)
 import TestSegmentation (segmentationIntegrationTests)
 import TestStepMonad (stepMonadUnitTests)
@@ -318,6 +319,7 @@ main =
       >> gridUnitTests
       >> techTreeUnitTests
       >> stepMonadUnitTests
+      >> actionQueueTests
       >> unitsUnitTests
       >> observationUnitTests
       >> segmentationIntegrationTests

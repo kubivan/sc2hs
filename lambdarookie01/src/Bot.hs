@@ -390,6 +390,7 @@ buildPylons = do
   when (foodCap + expectedFoodCap + 8 * scheduledPylons - foodUsed < 2) $
     void (planBuild ProtossPylon)
 
+debugUnitPos :: StepMonad BotDynamicState ()
 debugUnitPos = do
   heatMap <- (^. heatGroundEnemiesL) <$> agentGet
   obs <- agentObs
@@ -818,17 +819,17 @@ agentStepPhase Opening =
         _ <- afterSpawn startPylon (build ProtossAssimilator)
         gateway <- afterComplete startPylon (build ProtossGateway)
         _ <- afterSpawn gateway (build ProtossAssimilator)
-        core <- afterComplete gateway (build ProtossCyberneticsCore)
-        expansionNexus <- afterSpawn core (build ProtossNexus)
-        afterSpawn expansionNexus (buildNear expansionNexus ProtossPylon)
+        afterComplete gateway (build ProtossCyberneticsCore)
+    -- expansionNexus <- afterSpawn core (build ProtossNexus)
+    -- afterSpawn expansionNexus (buildNear expansionNexus ProtossPylon)
     return $ BuildOrderExecutor rootToMonitor obs (HashMap.fromList [])
 agentStepPhase (BuildOrderExecutor rootToMonitor obsPrev abilitiesPrev) =
   {-# SCC "agentStep:BuildOrderExecutor" #-}
   do
-    debugUnitPos
+    -- debugUnitPos
     agentUpdateGridIfNeeded obsPrev
     reassignIdleProbes
-    stepIstar
+    -- stepIstar
     obs <- agentObs
     abilities <- agentAbilities
     buildPylons
@@ -848,8 +849,8 @@ agentStepPhase (BuildArmyAndWin obsPrev deathBall) =
     agentUpdateGridIfNeeded obsPrev
     agentUpdateArmy obsPrev
     -- debugSquads
-    stepIstar
-    debugUnitPos
+    -- stepIstar
+    -- debugUnitPos
     reassignIdleProbes
     tryExpand
     agentArmyControl

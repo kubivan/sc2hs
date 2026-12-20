@@ -69,6 +69,7 @@ test-suite sc2monad-test
   type: exitcode-stdio-1.0
   main-is: Spec.hs
   other-modules:
+      TestActionQueue
       TestGrid
       TestObservation
       TestSegmentation

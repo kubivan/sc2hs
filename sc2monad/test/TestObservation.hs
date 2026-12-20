@@ -3,6 +3,7 @@
 
 module TestObservation (observationUnitTests) where
 
+import Actions (Action (Queued, SelfCommand))
 import Data.ProtoLens (defMessage)
 import Lens.Micro ((&), (.~), (^.))
 import Observation
@@ -22,11 +23,27 @@ import Units qualified
 observationUnitTests :: Spec
 observationUnitTests = describe "Observation" $ do
   it "addOrder adds an order to the matching unit" $ do
-    let updated = addOrder 1 HARVESTGATHERPROBE baseObservation
+    let updated = addOrder 1 (SelfCommand HARVESTGATHERPROBE [baseUnit]) baseObservation
     case updated ^. S.rawData . R.units of
       [u] -> do
         let abilityIds = map (^. R.abilityId) (u ^. R.orders)
         abilityIds `shouldBe` [fromIntegral (fromEnum HARVESTGATHERPROBE)]
+      other ->
+        expectationFailure $ "unexpected units " ++ show (length other)
+
+  it "addOrder preserves existing orders for an explicitly queued action" $ do
+    let existingOrder =
+          defMessage
+            & R.abilityId
+              .~ 1
+            & R.progress
+              .~ 0.5
+        unitWithOrder = baseUnit & R.orders .~ [existingOrder]
+        observationWithOrder =
+          baseObservation & S.rawData . R.units .~ [unitWithOrder]
+        updated = addOrder 1 (Queued (SelfCommand HARVESTGATHERPROBE [baseUnit])) observationWithOrder
+    case updated ^. S.rawData . R.units of
+      [u] -> map (^. R.progress) (u ^. R.orders) `shouldBe` [0.5, -1]
       other ->
         expectationFailure $ "unexpected units " ++ show (length other)
 

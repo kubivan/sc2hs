@@ -32,7 +32,7 @@ module Plan
   , scheduledCount
   ) where
 
-import Actions (Action (PointCommand, SelfCommand, UnitCommand), UnitTag)
+import Actions (Action (PointCommand, Queued, SelfCommand, UnitCommand), UnitTag)
 import AgentBulidUtils
 import Conduit (filterC, findC, runConduitPure, (.|))
 import Control.Monad (unless, void, when)
@@ -57,6 +57,7 @@ import Observation
   , unitsSelf
   )
 import PlanGraph
+import Proto.S2clientprotocol.Raw qualified as R
 import SC2.Grid
   ( addMark
   , removeMark
@@ -320,6 +321,9 @@ cleanupNodeProgram (BuildStructure uid phase) =
     BSReserving -> pure ()
     BSWaitResources cost -> agentModifyReservedCost (+ cost)
     BSGathering cost -> agentModifyReservedCost (+ cost)
+    BSWaitBuilder cost _ target _ -> do
+      agentModifyReservedCost (+ cost)
+      releaseReservedTarget uid target
     BSMove cost _ target _ -> do
       agentModifyReservedCost (+ cost)
       releaseReservedTarget uid target
@@ -394,6 +398,7 @@ nodePosition :: NodeProgram -> Maybe TilePos
 nodePosition ProgramEmpty = Nothing
 nodePosition (BuildStructure _ phase) =
   case phase of
+    BSWaitBuilder _ _ target _ -> Just (tilePos target)
     BSMove _ _ target _ -> Just (tilePos target)
     BSIssued _ _ target _ -> Just (tilePos target)
     BSAccepted _ target _ _ -> Just (tilePos target)
@@ -416,29 +421,30 @@ commandBuild ::
   Unit ->
   UnitTypeId ->
   Target ->
+  Bool ->
   StepMonad d ()
-commandBuild builder uid target = do
+commandBuild builder uid target isQueued = do
   si <- agentStatic
   let ability = unitToAbility (unitTraits si) uid
-  case target of
-    TargetPos pos -> do
-      command [PointCommand ability [builder] (toPoint2D pos)]
-    TargetUnit targetUnit ->
-      command [UnitCommand ability [builder] targetUnit]
+      action =
+        case target of
+          TargetPos pos -> PointCommand ability [builder] (toPoint2D pos)
+          TargetUnit targetUnit -> UnitCommand ability [builder] targetUnit
+  if isQueued then command [Queued action] else command [action]
 
 commandMoveToTarget ::
-  (HasObs d, HasGrid d, HasPlanGraph d) =>
+  (HasObs d, HasPlanGraph d) =>
   Unit ->
   Target ->
-  UnitTypeId ->
+  Bool ->
   StepMonad d ()
-commandMoveToTarget builder target uid = do
-  case target of
-    TargetPos pos -> do
-      -- agentModifyGrid (\grid -> addMark grid (getFootprint uid) pos)
-      command [PointCommand MOVE [builder] (toPoint2D pos)]
-    TargetUnit targetUnit -> do
-      command [PointCommand MOVE [builder] (toPoint2D . tilePos $ targetUnit)]
+commandMoveToTarget builder target queued = do
+  graph <- agentGet <&> (^. planGraphL)
+  let moveAction = PointCommand MOVE [builder] (toPoint2D . tilePos $ target)
+      action
+        | queued = Queued moveAction
+        | otherwise = moveAction
+  command [action]
 
 unitHasOrder :: AbilityId -> Unit -> Bool
 unitHasOrder order u = order `elem` unitOrders u
@@ -536,6 +542,34 @@ liftLeafStepResult ::
   (UnitTypeId -> leafPhase -> NodeProgram) -> UnitTypeId -> StepResult leafPhase -> IntentStepResult
 liftLeafStepResult wrap outer = fmap (wrap outer)
 
+isOrderActive :: Unit -> Target -> Bool
+isOrderActive builder target =
+  case listToMaybe (builder ^. #orders) of
+    Nothing -> False
+    Just order ->
+      let ability = toEnum' (order ^. #abilityId)
+       in if ability == MOVE
+            then orderTargetsPosition order target
+            else False -- ability == buildAbility && orderTargetsTarget order target
+ where
+  orderTargetsPosition :: R.UnitOrder -> Target -> Bool
+  orderTargetsPosition order expected =
+    case order ^. #maybe'target of
+      Just (R.UnitOrder'TargetWorldSpacePos pos) ->
+        tilePos pos == tilePos expected
+      _ -> False
+
+  orderTargetsTarget :: R.UnitOrder -> Target -> Bool
+  orderTargetsTarget order expected =
+    case order ^. #maybe'target of
+      Just (R.UnitOrder'TargetWorldSpacePos pos) ->
+        tilePos pos == tilePos expected
+      Just (R.UnitOrder'TargetUnitTag tag) ->
+        case expected of
+          TargetUnit unit -> tag == unit ^. #tag
+          TargetPos _ -> False
+      _ -> False
+
 tickBuildPhase ::
   (HasObs d, HasGrid d, HasPlanGraph d) =>
   PlanNodeRef ->
@@ -584,9 +618,32 @@ tickBuildPhase iid uid placementAnchor currentPhase =
                         else stepNeedResult ProtossPylon
                 Just target -> do
                   reserveLandForTarget uid target
-                  commandMoveToTarget builder target uid
+                  let queued = not $ isUnitAvailable builder
                   frame <- (^. #gameLoop) <$> agentObs
-                  goNextFrame (BSMove reserved (builder ^. #tag) target frame)
+                  if queued
+                    then do
+                      goNextFrame (BSWaitBuilder reserved (builder ^. #tag) target frame)
+                    else do
+                      commandMoveToTarget builder target False
+                      commandBuild (fromJust mbBuilder) uid target True
+                      goNextFrame (BSIssued reserved (builder ^. #tag) target frame)
+        BSWaitBuilder reserved builder target startFrame -> do
+          frame <- (^. #gameLoop) <$> agentObs
+          mbBuilder <- (`getUnit` builder) <$> agentObs
+          let isOurTurn = isUnitAvailable <$> mbBuilder -- <*> pure target
+              builder = fromJust mbBuilder
+              -- updating the target, so geyser snapshots (from fog of war) are replaced with actual units
+              -- target <- updateTarget target
+              advance
+                | isNothing mbBuilder = do
+                    traceM ("[plan][error]: missing builder for " ++ show target)
+                    stepDoneResult currentPhase PlanFailed Nothing
+                | isOurTurn == Just True = do
+                    traceM ("[plan][BSWaitBuilder]: its our turn!" ++ show target)
+                    commandMoveToTarget builder target False
+                    goNextFrame (BSMove reserved (builder ^. #tag) target frame)
+                | otherwise = retryNextFrame
+          advance
         BSMove reserved builder target startFrame -> do
           frame <- (^. #gameLoop) <$> agentObs
           mbBuilder <- (`getUnit` builder) <$> agentObs
@@ -594,19 +651,21 @@ tickBuildPhase iid uid placementAnchor currentPhase =
           target <- updateTarget target
           let mbDistToTarget = distManhattan target <$> mbBuilder
               timedOut = maybe False (buildPhaseTimedOut frame startFrame) mbDistToTarget
-              advanceIssuedPhase
+              advanceMovePhase
                 | isNothing mbBuilder = do
                     traceM ("[plan][error]: missing builder for " ++ show target)
                     stepDoneResult currentPhase PlanFailed Nothing
                 | maybe False (< 5) mbDistToTarget = do
                     traceM $ "[plan] target reached. issue build command" ++ show uid ++ " " ++ show target
-                    commandBuild (fromJust mbBuilder) uid target
+                    commandBuild (fromJust mbBuilder) uid target True
                     goNextFrame (BSIssued reserved builder target frame)
-                | timedOut =
+                | timedOut = do
                     traceM ("[error]: timeout for " ++ show (target, mbBuilder))
-                      >> stepDoneResult currentPhase PlanFailed Nothing
+                    stepDoneResult currentPhase PlanFailed Nothing
                 | otherwise = retryNextFrame
-          advanceIssuedPhase
+          traceM . fmt $
+            "[plan][BSMove]: " +|| builder ||+ " dist target " +|| mbDistToTarget ||+ " " +|| target ||+ ""
+          advanceMovePhase
         BSIssued reserved builder target startFrame -> do
           obs <- agentObs
           si <- agentStatic

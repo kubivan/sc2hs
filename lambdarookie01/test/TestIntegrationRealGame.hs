@@ -3,12 +3,14 @@
 
 module TestIntegrationRealGame (integrationRealGameTests) where
 
+import Actions (getCmd, getExecutors)
 import Agent (Agent (..), StepPlan (..))
 import Bot (BotAgent (..), BotPhase (..))
 import BotDynamicState (BotDynamicState (..))
 import Conduit (filterC, (.|))
 import Control.Concurrent (threadDelay)
 import Control.Exception (SomeException, bracket, catch)
+import Control.Monad (foldM, unless, void, when)
 import Data.Function (on)
 import Data.HashMap.Strict qualified as HashMap
 import Data.List (find, groupBy, isInfixOf, sortOn)
@@ -17,6 +19,10 @@ import Plan
   ( PlanGraph (pgNodes)
   , PlanNode (pnStatus)
   , PlanNodeStatus (NodeActive, NodePending)
+  , afterSpawn
+  , build
+  , composeBuildOrder
+  , runPlanGraph
   )
 import Data.Maybe (catMaybes)
 import Data.ProtoLens (defMessage)
@@ -34,7 +40,7 @@ import Proto.S2clientprotocol.Error qualified as Error
 import Proto.S2clientprotocol.Sc2api qualified as A
 import SC2.Client (unitAbilities, unitAbilitiesRaw)
 import SC2.Grid
-import SC2.Ids.AbilityId (AbilityId (PROTOSSBUILDNEXUS))
+import SC2.Ids.AbilityId (AbilityId (PROTOSSBUILDNEXUS), isBuildAbility)
 import SC2.Ids.UnitTypeId
   ( UnitTypeId
       ( ProtossAssimilator
@@ -42,6 +48,7 @@ import SC2.Ids.UnitTypeId
       , ProtossGateway
       , ProtossNexus
       , ProtossPylon
+      , ProtossProbe
       , ProtossRoboticsFacility
       )
   )
@@ -50,13 +57,14 @@ import SC2.Proto.Data (Alliance (Self), Map (LocalMap))
 import SC2.Proto.Requests qualified as Proto
 import SC2.Spatial (distSquaredI, tilePos, toPoint2D)
 import SC2.TilePos (TilePos)
+import SC2.TechTree (unitToAbility)
+import StepMonad (StaticInfo (unitTraits), runStepM)
 import System.Directory (doesFileExist)
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath (takeDirectory, takeFileName)
 import System.Process (readProcessWithExitCode)
 import Test.Hspec
-import StepMonad (runStepM)
 import Units (MapClusters, Unit, dbscan, isGeyser, isMineral, runC, toEnum')
 
 integrationRealGameTests :: Spec
@@ -72,6 +80,16 @@ integrationRealGameTests =
       case env of
         Nothing -> pendingWith "Set SC2_INTEGRATION=1 and SC2_TEST_MAP_PATH to run integration tests"
         Just cfg -> withGame cfg testNexusPlacementMatchesExpands
+    it "queues several build commands in the builder's observed orders" $ do
+      env <- integrationEnv
+      case env of
+        Nothing -> pendingWith "Set SC2_INTEGRATION=1 and SC2_TEST_MAP_PATH to run integration tests"
+        Just cfg -> withGame cfg testQueueSimple
+    it "completes queued pylon-assimilator-assimilator-pylon builds with one builder" $ do
+      env <- integrationEnv
+      case env of
+        Nothing -> pendingWith "Set SC2_INTEGRATION=1 and SC2_TEST_MAP_PATH to run integration tests"
+        Just cfg -> withGame cfg testQueueAssimilators
 
 data IntegrationEnv = IntegrationEnv
   { ieMapPath :: FilePath
@@ -237,6 +255,153 @@ testBuildOrderCompletesBuildings conn = do
       pure $ BotAgent (BuildOrderExecutor rootRef obs abilityMap) staticInfo ds' env
 
   waitUntilBuildOrderComplete conn 8000 injected
+
+testQueueSimple :: WS.Connection -> IO ()
+testQueueSimple conn = do
+  let queuedTypes = [ProtossPylon, ProtossAssimilator]
+  (agent, expectedAbilities) <- startQueuedBuilds conn queuedTypes False
+  waitForObservedBuildOrders conn 8000 agent expectedAbilities
+
+testQueueAssimilators :: WS.Connection -> IO ()
+testQueueAssimilators conn = do
+  let queuedTypes = [ProtossPylon, ProtossAssimilator, ProtossAssimilator, ProtossPylon]
+  (agent, expectedAbilities) <- startQueuedBuilds conn queuedTypes True
+  waitForQueuedBuildCompletion conn 8000 agent queuedTypes expectedAbilities
+
+data QueueTestAgent = QueueTestAgent StaticInfo BotDynamicState
+
+instance Agent QueueTestAgent where
+  makeAgent _ _ _ _ _ =
+    ioError $ userError "QueueTestAgent is initialized from the real-game BotAgent"
+
+  agentRace _ = C.Protoss
+
+  agentStep (QueueTestAgent staticInfo dynamicState) response abilities = do
+    let obs = response ^. #observation
+        stateForStep =
+          dynamicState
+            { dsObs = obs
+            , dsGrid = gridUpdate obs (dsGrid dynamicState)
+            }
+        (_, plan, dynamicState') =
+          runStepM
+            staticInfo
+            abilities
+            stateForStep
+            runPlanGraph
+    pure (QueueTestAgent staticInfo dynamicState', plan)
+
+startQueuedBuilds :: WS.Connection -> [UnitTypeId] -> Bool -> IO (QueueTestAgent, [Int])
+startQueuedBuilds conn queuedTypes sequenceAfterSpawn = do
+  botAgent <- initAgent conn
+  response <- Proto.sendRequestSync conn Proto.requestObservation
+  abilityRaw <- unitAbilitiesRaw conn (response ^. #observation)
+  let abilityMap = unitAbilities abilityRaw
+      obs = response ^. #observation . #observation
+  case botAgent of
+    EmptyBotAgent -> expectationFailure "agent unexpectedly became EmptyBotAgent" >> error "unreachable"
+    BotAgent _ staticInfo dynamicState _ -> do
+      let (_, _, dynamicState') =
+            runStepM
+              staticInfo
+              abilityMap
+              (dynamicState{dsObs = obs})
+              (composeBuildOrder buildProgram)
+          expectedAbilities = fromEnum . unitToAbility (unitTraits staticInfo) <$> queuedTypes
+      pure (QueueTestAgent staticInfo dynamicState', expectedAbilities)
+ where
+  buildProgram
+    | sequenceAfterSpawn
+    , firstType : rest <- queuedTypes = do
+        firstRef <- build firstType
+        void $
+          foldM
+            (\parent uid -> afterSpawn parent (build uid))
+            firstRef
+            rest
+    | otherwise = mapM_ (void . build) queuedTypes
+
+waitForObservedBuildOrders :: WS.Connection -> Int -> QueueTestAgent -> [Int] -> IO ()
+waitForObservedBuildOrders conn maxTicks startAgent expectedAbilities = go 0 startAgent
+ where
+  go n agent
+    | n >= maxTicks =
+        expectationFailure $
+          "Timed out waiting for queued build orders " <> show expectedAbilities
+    | otherwise = do
+        (agent', _) <- runSingleTickChecked conn agent
+        response <- Proto.sendRequestSync conn Proto.requestObservation
+        let actionErrors = response ^. #observation . #actionErrors
+        unless (null actionErrors) $
+          expectationFailure $ "SC2 reported queued-build action errors: " <> show actionErrors
+        let obs = response ^. #observation . #observation
+            builderOrders =
+              [ buildOrderAbilities unit
+              | unit <- obs ^. #rawData . #units
+              , unit ^. #alliance == Self
+              , toEnum' (unit ^. #unitType) == ProtossProbe
+              ]
+        if any (expectedAbilities `isInfixOf`) builderOrders
+          then pure ()
+          else go (n + 1) agent'
+
+  buildOrderAbilities :: Unit -> [Int]
+  buildOrderAbilities unit =
+    [ fromIntegral (order ^. #abilityId)
+    | order <- unit ^. #orders
+    , isBuildAbility (toEnum' (fromIntegral (order ^. #abilityId)))
+    ]
+
+waitForQueuedBuildCompletion ::
+  WS.Connection ->
+  Int ->
+  QueueTestAgent ->
+  [UnitTypeId] ->
+  [Int] ->
+  IO ()
+waitForQueuedBuildCompletion conn maxTicks startAgent queuedTypes expectedAbilities = go 0 startAgent []
+ where
+  go n agent issuedCommands
+    | n >= maxTicks =
+        expectationFailure $
+          "Timed out waiting for queued buildings; issued="
+            <> show (map snd issuedCommands)
+    | otherwise = do
+        (agent', plan) <- runSingleTickChecked conn agent
+        let buildCommands =
+              [ (show action, (unit ^. #tag, fromEnum (getCmd action)))
+              | action <- botCommands plan
+              , isBuildAbility (getCmd action)
+              , unit <- getExecutors action
+              ]
+            issuedCommands' = appendUniqueCommands issuedCommands buildCommands
+        response <- Proto.sendRequestSync conn Proto.requestObservation
+        let actionErrors = response ^. #observation . #actionErrors
+        unless (null actionErrors) $
+          expectationFailure $ "SC2 reported queued-build action errors: " <> show actionErrors
+        let obs = response ^. #observation . #observation
+            completed = countCompletedSelfBuildings obs
+            allCompleted = allRequiredPresent (requiredTypeCounts queuedTypes) completed
+            issuedAbilities = map (snd . snd) issuedCommands'
+            issuedBuilderTags = Set.fromList (map (fst . snd) issuedCommands')
+        if allCompleted
+          then do
+            issuedAbilities `shouldBe` expectedAbilities
+            Set.size issuedBuilderTags `shouldBe` 1
+          else go (n + 1) agent' issuedCommands'
+
+  appendUniqueCommands previous next =
+    foldl
+      (\commands command@(key, _) ->
+         if any ((== key) . fst) commands
+           then commands
+           else commands ++ [command]
+      )
+      previous
+      next
+
+requiredTypeCounts :: [UnitTypeId] -> HashMap.HashMap UnitTypeId Int
+requiredTypeCounts = foldl (\counts unitType -> HashMap.insertWith (+) unitType 1 counts) HashMap.empty
 
 testNexusPlacementMatchesExpands :: WS.Connection -> IO ()
 testNexusPlacementMatchesExpands conn = do
@@ -451,15 +616,38 @@ initAgent conn = do
 
   makeAgent EmptyBotAgent playerId gi gd obs0
 
-runSingleTick :: WS.Connection -> BotAgent -> IO (BotAgent, StepPlan)
-runSingleTick conn agent = do
+runSingleTick :: (Agent agent) => WS.Connection -> agent -> IO (agent, StepPlan)
+runSingleTick = runSingleTickWithActionCheck False
+
+runSingleTickChecked :: (Agent agent) => WS.Connection -> agent -> IO (agent, StepPlan)
+runSingleTickChecked = runSingleTickWithActionCheck True
+
+runSingleTickWithActionCheck ::
+  (Agent agent) =>
+  Bool ->
+  WS.Connection ->
+  agent ->
+  IO (agent, StepPlan)
+runSingleTickWithActionCheck checkActionResults conn agent = do
   responseObs <- Proto.sendRequestSync conn Proto.requestObservation
   abilityRaw <- unitAbilitiesRaw conn (responseObs ^. #observation)
   let abilityMap = unitAbilities abilityRaw
 
   (agent', plan@(StepPlan cmds chats dbgs)) <-
     agentStep agent (responseObs ^. #observation) abilityMap
-  _ <- Proto.sendRequestSync conn (Proto.requestAction cmds chats)
+  responseAction <- Proto.sendRequestSync conn (Proto.requestAction cmds chats)
+  let actionResults = responseAction ^. #action . #result
+      failedResults =
+        [ (index, result, command)
+        | (index, (result, command)) <- zip [0 :: Int ..] (zip actionResults cmds)
+        , result /= Error.Success
+        ]
+  when (checkActionResults && not (null failedResults)) $
+    expectationFailure $
+      "SC2 rejected queued-test actions: "
+        <> show failedResults
+        <> "; commands="
+        <> show cmds
   _ <- Proto.sendRequestSync conn (Proto.requestDebug dbgs)
   _ <- Proto.sendRequestSync conn Proto.requestStep
   pure (agent', plan)

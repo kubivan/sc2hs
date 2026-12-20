@@ -3,13 +3,18 @@
 module TestIntentDsl (intentDslTests) where
 
 import BotDynamicState (BotDynamicState (dsPlanGraph))
+import AgentBulidUtils (findClosestBuilder)
 import Data.HashMap.Strict qualified as HashMap
 import Data.Map qualified as Map
+import Data.ProtoLens (defMessage)
 import Plan
 import Lens.Micro ((&), (.~))
+import Observation (Cost (..))
 import SC2.Grid (gridFromLines)
+import SC2.Ids.AbilityId (AbilityId (PROTOSSBUILDPYLON))
 import SC2.Ids.UnitTypeId (UnitTypeId (ProtossNexus, ProtossPylon, ProtossProbe))
 import SC2.Proto.Data (Alliance (Self))
+import PlanGraph (activeBuildAssignments, hasActiveBuildForBuilder)
 import StepMonad (runStepM)
 import Target (Target (TargetPos))
 import Test.Hspec
@@ -111,3 +116,65 @@ intentDslTests = describe "Plan graph" $ do
           runStepM (mkStaticInfo grid) HashMap.empty ds' (expectedCount ProtossPylon)
 
     count `shouldBe` 1
+
+  it "recognizes builders assigned in another active build phase" $ do
+    let activeMove =
+          PlanNode
+            (PlanNodeRef 0)
+            []
+            Nothing
+            NodeActive
+            (BuildStructure ProtossPylon (BSMove (Cost 0 0) 101 (TargetPos (3, 3)) 0))
+        activeIssue =
+          PlanNode
+            (PlanNodeRef 1)
+            []
+            Nothing
+            NodeActive
+            (BuildStructure ProtossNexus (BSIssued (Cost 0 0) 202 (TargetPos (4, 4)) 0))
+        completedMove =
+          PlanNode
+            (PlanNodeRef 2)
+            []
+            Nothing
+            NodeCompleted
+            (BuildStructure ProtossPylon (BSIssued (Cost 0 0) 303 (TargetPos (5, 5)) 0))
+        graph =
+          emptyPlanGraph
+            { pgNodes =
+                Map.fromList
+                  [ (PlanNodeRef 0, activeMove)
+                  , (PlanNodeRef 1, activeIssue)
+                  , (PlanNodeRef 2, completedMove)
+                  ]
+            }
+
+    hasActiveBuildForBuilder 101 graph `shouldBe` True
+    hasActiveBuildForBuilder 202 graph `shouldBe` True
+    hasActiveBuildForBuilder 303 graph `shouldBe` False
+
+  it "selects an active builder by its planned target, not its unrelated orders" $ do
+    let activeBuilder =
+          mockUnit 101 ProtossProbe Self (0, 0, 0)
+            & #orders
+              .~ [defMessage & #abilityId .~ fromIntegral (fromEnum PROTOSSBUILDPYLON)]
+        availableBuilder = mockUnit 202 ProtossProbe Self (4, 4, 0)
+        assignedTarget = TargetPos (8, 8)
+        target = TargetPos (4, 4)
+        graph =
+          emptyPlanGraph
+            { pgNodes =
+                Map.singleton
+                  (PlanNodeRef 0)
+                  ( PlanNode
+                      (PlanNodeRef 0)
+                      []
+                      Nothing
+                      NodeActive
+                      (BuildStructure ProtossPylon (BSMove (Cost 0 0) 101 assignedTarget 0))
+                  )
+            }
+        obs = mkObservation [activeBuilder, availableBuilder] 0
+
+    activeBuildAssignments graph `shouldBe` [(101, assignedTarget)]
+    findClosestBuilder obs graph target `shouldBe` Just activeBuilder

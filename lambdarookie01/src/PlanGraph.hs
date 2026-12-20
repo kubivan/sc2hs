@@ -11,12 +11,15 @@ module PlanGraph
   , EdgeTrigger (..)
   , PlanStatus (..)
   , HasPlanGraph (..)
+  , activeBuildAssignments
+  , hasActiveBuildForBuilder
   )
 where
 
 import Actions (UnitTag)
 import Data.Map (Map)
 import Data.Map qualified as Map
+import Data.Maybe (mapMaybe)
 import Data.Set qualified as Set
 import Data.Word (Word32)
 import Lens.Micro (Lens')
@@ -35,6 +38,8 @@ data BuildStructurePhase
   = BSReserving
   | BSWaitResources Cost
   | BSGathering Cost
+  | -- wait until previous builder action is complete
+    BSWaitBuilder Cost UnitTag Target Word32
   | BSMove Cost UnitTag Target Word32
   | BSIssued Cost UnitTag Target Word32
   | -- builder, unit, startFrame, distance
@@ -85,6 +90,34 @@ data PlanGraph = PlanGraph
   , pgReservedTargets :: Set.Set (UnitTypeId, Target)
   }
   deriving (Show)
+
+hasActiveBuildForBuilder :: UnitTag -> PlanGraph -> Bool
+hasActiveBuildForBuilder builder graph = any isAssignedBuild (Map.elems (pgNodes graph))
+ where
+  isAssignedBuild node =
+    pnStatus node == NodeActive
+      && case pnProgram node of
+        BuildStructure _ phase -> fmap fst (buildPhaseAssignment phase) == Just builder
+        _ -> False
+
+activeBuildAssignments :: PlanGraph -> [(UnitTag, Target)]
+activeBuildAssignments graph = mapMaybe assignment (Map.elems (pgNodes graph))
+ where
+  assignment node
+    | pnStatus node /= NodeActive = Nothing
+    | otherwise =
+        case pnProgram node of
+          BuildStructure _ phase -> buildPhaseAssignment phase
+          _ -> Nothing
+
+buildPhaseAssignment :: BuildStructurePhase -> Maybe (UnitTag, Target)
+buildPhaseAssignment phase =
+  case phase of
+    BSMove _ tag target _ -> Just (tag, target)
+    BSIssued _ tag target _ -> Just (tag, target)
+    BSAccepted tag target _ _ -> Just (tag, target)
+    BSMonitoring tag target -> Just (tag, target)
+    _ -> Nothing
 
 emptyPlanGraph :: PlanGraph
 emptyPlanGraph = PlanGraph 0 Map.empty Set.empty

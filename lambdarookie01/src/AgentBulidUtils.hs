@@ -14,6 +14,7 @@ import Lens.Micro ((^.))
 import Observation
   ( Cost
   , Observation
+  , getUnit
   , obsUnitsC
   , unitsSelf
   )
@@ -47,7 +48,7 @@ import Units
   )
 import Utils
 
-import Conduit (filterC, mapC, (.|))
+import Conduit (concatMapC, filterC, mapC, (.|))
 import Data.Conduit (runConduitPure)
 import Data.Foldable (minimumBy)
 import Data.Foldable.Extra (asum)
@@ -56,8 +57,13 @@ import Data.Maybe (listToMaybe)
 import Data.Ord (comparing)
 import Data.Set qualified as Set
 import Footprint (getFootprint)
-import PlanGraph (HasPlanGraph (..), PlanGraph (..))
+import PlanGraph
+  ( HasPlanGraph (..)
+  , PlanGraph (..)
+  , activeBuildAssignments
+  )
 import SC2.Spatial (distantFromAll)
+import Safe (minimumByMay)
 import Target (Target (..))
 
 findAssignee :: Observation -> Action -> Maybe Unit
@@ -72,23 +78,47 @@ actionCostSafe si act = unitCost (unitTraits si) <$> (abilityToUnitSafe (unitTra
 actionsCost :: StaticInfo -> [Action] -> Cost
 actionsCost si xs = sum $ actionCost si <$> xs
 
-agentFindBuilder :: (HasObs d) => Target -> StepMonad d (Maybe Unit)
-agentFindBuilder target = findBuilder <$> agentObs <*> pure target
+agentFindBuilder :: (HasObs d, HasPlanGraph d) => Target -> StepMonad d (Maybe Unit)
+agentFindBuilder target = do
+  obs <- agentObs
+  graph <- (^. planGraphL) <$> agentGet
+  pure $ findClosestBuilder obs graph target
+
+-- TODO: works only for protoss, one of those placese need to be changed for Random bot
+-- selectBuilderFor :: (Monad m) => Target -> ConduitT Unit Void m (Maybe Unit)
+findClosestBuilder :: Observation -> PlanGraph -> Target -> Maybe Unit
+findClosestBuilder obs graph target =
+  fst <$> minimumByMay (comparing (distSquaredI target . snd)) (activeBuilders ++ availableBuilders)
+ where
+  activeBuilders =
+    [ (builder, tilePos assignedTarget)
+    | (builderTag, assignedTarget) <- activeBuildAssignments graph
+    , Just builder <- [getUnit obs builderTag]
+    ]
+  availableBuilders = collectBuilderTargets obs
+
+collectBuilderTargets :: Observation -> [(Unit, TilePos)]
+collectBuilderTargets obs =
+  runC $
+    unitsSelf obs
+      .| unitTypeC ProtossProbe
+      .| filterC isUnitAvailable
+      .| mapC (\unit -> (unit, tilePos (unit ^. #pos)))
+
+isUnitAvailable :: Unit -> Bool
+isUnitAvailable unit =
+  Prelude.null (unit ^. #orders)
+    || ( length (unit ^. #orders) == 1
+           && HARVESTGATHERPROBE `elem` map (toEnum' . (^. #abilityId)) (unit ^. #orders)
+       )
 
 findBuilder :: Observation -> Target -> Maybe Unit
 findBuilder obs target =
   runConduitPure $
     unitsSelf obs
       .| unitTypeC ProtossProbe
-      .| filterC isAvailable
+      .| filterC isUnitAvailable
       .| closestC target
- where
-  isAvailable :: Unit -> Bool
-  isAvailable unit =
-    Prelude.null (unit ^. #orders)
-      || ( length (unit ^. #orders) == 1
-             && HARVESTGATHERPROBE `elem` map (toEnum' . (^. #abilityId)) (unit ^. #orders)
-         )
 
 pylonRadius :: Float
 pylonRadius = 6.5
@@ -128,15 +158,16 @@ findPlacementPos _ obs _ grid gridHeight uid = go pylons
         .| unitTypeC ProtossPylon
         .| mapTilePosC
 
-placementGridWithReservations :: (HasGrid d, HasPlanGraph d) => UnitTypeId -> StepMonad d Grid
-placementGridWithReservations uid = do
+placementGridWithReservations :: (HasGrid d, HasPlanGraph d) => StepMonad d Grid
+placementGridWithReservations = do
   grid <- agentGrid
   dynamicState <- agentGet
   let reservedTargets =
         [ (pos, reservedUid)
         | (reservedUid, TargetPos pos) <- Set.toList $ pgReservedTargets (dynamicState ^. planGraphL)
         ]
-  pure $ foldr (\(pos, ruid) currentGrid -> gridPlace currentGrid ruid pos) grid reservedTargets
+      placeReservations (pos, ruid) currentGrid = gridPlace currentGrid ruid pos
+  pure $ foldr placeReservations grid reservedTargets
 
 findFreeGeyser :: (HasObs d, HasPlanGraph d) => StepMonad d (Maybe Unit)
 findFreeGeyser = listToMaybe <$> freeGeysers
@@ -176,7 +207,7 @@ findPlacementTarget uid
       pure $ TargetUnit <$> geyser
   | otherwise = do
       obs <- agentObs
-      grid <- placementGridWithReservations uid
+      grid <- placementGridWithReservations
       si <- agentStatic
       pure $ TargetPos <$> findPlacementPos si obs (expandsPos si) grid (heightMap si) uid
 
@@ -187,7 +218,7 @@ findPlacementTargetNear uid origin
       geyser <- findFreeGeyserNear origin
       pure $ TargetUnit <$> geyser
   | otherwise = do
-      grid <- placementGridWithReservations uid
+      grid <- placementGridWithReservations
       si <- agentStatic
       pure $
         TargetPos
