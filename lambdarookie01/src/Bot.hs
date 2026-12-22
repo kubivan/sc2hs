@@ -826,10 +826,10 @@ agentStepPhase Opening =
 agentStepPhase (BuildOrderExecutor rootToMonitor obsPrev abilitiesPrev) =
   {-# SCC "agentStep:BuildOrderExecutor" #-}
   do
-    -- debugUnitPos
+    debugUnitPos
     agentUpdateGridIfNeeded obsPrev
     reassignIdleProbes
-    -- stepIstar
+    stepIstar
     obs <- agentObs
     abilities <- agentAbilities
     buildPylons
@@ -849,8 +849,8 @@ agentStepPhase (BuildArmyAndWin obsPrev deathBall) =
     agentUpdateGridIfNeeded obsPrev
     agentUpdateArmy obsPrev
     -- debugSquads
-    -- stepIstar
-    -- debugUnitPos
+    stepIstar
+    debugUnitPos
     reassignIdleProbes
     tryExpand
     agentArmyControl

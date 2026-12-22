@@ -432,6 +432,22 @@ commandBuild builder uid target isQueued = do
           TargetUnit targetUnit -> UnitCommand ability [builder] targetUnit
   if isQueued then command [Queued action] else command [action]
 
+commandBuildAction ::
+  (HasObs d) =>
+  Unit ->
+  UnitTypeId ->
+  Target ->
+  Bool ->
+  StepMonad d Action
+commandBuildAction builder uid target isQueued = do
+  si <- agentStatic
+  let ability = unitToAbility (unitTraits si) uid
+      action =
+        case target of
+          TargetPos pos -> PointCommand ability [builder] (toPoint2D pos)
+          TargetUnit targetUnit -> UnitCommand ability [builder] targetUnit
+  if isQueued then pure (Queued action) else pure action
+
 commandMoveToTarget ::
   (HasObs d, HasPlanGraph d) =>
   Unit ->
@@ -630,7 +646,8 @@ tickBuildPhase iid uid placementAnchor currentPhase =
         BSWaitBuilder reserved builder target startFrame -> do
           frame <- (^. #gameLoop) <$> agentObs
           mbBuilder <- (`getUnit` builder) <$> agentObs
-          let isOurTurn = isUnitAvailable <$> mbBuilder -- <*> pure target
+          -- it's our builder, as soon as it idle or redirected back to harvesting - we can assign our task to it
+          let isOurTurn = isUnitAvailable <$> mbBuilder
               builder = fromJust mbBuilder
               -- updating the target, so geyser snapshots (from fog of war) are replaced with actual units
               -- target <- updateTarget target
@@ -657,7 +674,11 @@ tickBuildPhase iid uid placementAnchor currentPhase =
                     stepDoneResult currentPhase PlanFailed Nothing
                 | maybe False (< 5) mbDistToTarget = do
                     traceM $ "[plan] target reached. issue build command" ++ show uid ++ " " ++ show target
-                    commandBuild (fromJust mbBuilder) uid target True
+                    obs <- agentObs
+                    -- prepend build action to the list of already queued
+                    let builderActions = unitOrdersToActions obs (fromJust mbBuilder)
+                    buildAction <- commandBuildAction (fromJust mbBuilder) uid target False
+                    command $ buildAction : [Queued a | a <- builderActions]
                     goNextFrame (BSIssued reserved builder target frame)
                 | timedOut = do
                     traceM ("[error]: timeout for " ++ show (target, mbBuilder))

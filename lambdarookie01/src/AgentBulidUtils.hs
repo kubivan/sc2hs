@@ -53,7 +53,7 @@ import Data.Conduit (runConduitPure)
 import Data.Foldable (minimumBy)
 import Data.Foldable.Extra (asum)
 import Data.List (find, sortBy)
-import Data.Maybe (listToMaybe)
+import Data.Maybe (listToMaybe, mapMaybe)
 import Data.Ord (comparing)
 import Data.Set qualified as Set
 import Footprint (getFootprint)
@@ -241,3 +241,21 @@ getOverWorkersFrom buildings workers = concatMap getFrom buildings
    where
     unitsToDrop = b ^. #assignedHarvesters - b ^. #idealHarvesters
     assignedWorkers = filter (unitIsAssignedTo b) workers
+
+unitOrdersToActions :: Observation -> Unit -> [Action]
+unitOrdersToActions obs builder =
+  case mapMaybe (orderToAction obs builder) (builder ^. #orders) of
+    [] -> []
+    first : rest -> first : map Queued rest
+ where
+  orderToAction :: Observation -> Unit -> UnitOrder -> Maybe Action
+  orderToAction observation executor order =
+    let ability = toEnum' (order ^. #abilityId)
+        executors = [executor]
+     in case order ^. #maybe'target of
+          Just (R.UnitOrder'TargetWorldSpacePos pos) ->
+            Just (PointCommand ability executors (toPoint2D pos))
+          Just (R.UnitOrder'TargetUnitTag tag) ->
+            UnitCommand ability executors <$> getUnit observation tag
+          _ ->
+            Just (SelfCommand ability executors)
