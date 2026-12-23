@@ -612,37 +612,34 @@ tickBuildPhase iid uid placementAnchor currentPhase =
             then retryNextFrame
             else goNextTick (BSGathering reserved)
         BSGathering reserved -> do
-          -- TODO: organize as goNextFrame = | guards
-          placement <-
+          mbPlacement <-
             maybe
               (findPlacementTarget uid)
               (findPlacementTargetNear uid)
               placementAnchor
-          mbBuilder <- maybe (pure Nothing) agentFindBuilder placement
-          case mbBuilder of
-            Nothing -> retryNextFrame
-            Just builder -> do
-              traceM ("[plan][gathering] placement for " ++ show uid ++ " : " ++ show placement)
-              expectingPylonSupport <- expectingPylons
-              case placement of
-                Nothing ->
-                  case uid of
+          mbBuilder <- maybe (pure Nothing) agentFindBuilder mbPlacement
+          let advance
+                | (Just builder, Just target) <- (mbBuilder, mbPlacement) = do
+                    traceM ("[plan][gathering] placement for " ++ show uid ++ " : " ++ show target)
+                    reserveLandForTarget uid target
+                    let queued = not $ isUnitAvailable builder
+                    frame <- (^. #gameLoop) <$> agentObs
+                    if queued
+                      then do
+                        goNextFrame (BSWaitBuilder reserved (builder ^. #tag) target frame)
+                      else do
+                        commandMoveToTarget builder target False
+                        commandBuild builder uid target True
+                        goNextFrame (BSIssued reserved (builder ^. #tag) target frame)
+                | isNothing mbPlacement = case uid of
                     ProtossAssimilator -> retryNextFrame
-                    _ ->
+                    _ -> do
+                      expectingPylonSupport <- expectingPylons
                       if expectingPylonSupport
                         then retryNextFrame
                         else stepNeedResult ProtossPylon
-                Just target -> do
-                  reserveLandForTarget uid target
-                  let queued = not $ isUnitAvailable builder
-                  frame <- (^. #gameLoop) <$> agentObs
-                  if queued
-                    then do
-                      goNextFrame (BSWaitBuilder reserved (builder ^. #tag) target frame)
-                    else do
-                      commandMoveToTarget builder target False
-                      commandBuild (fromJust mbBuilder) uid target True
-                      goNextFrame (BSIssued reserved (builder ^. #tag) target frame)
+                | otherwise = retryNextFrame
+          advance
         BSWaitBuilder reserved builder target startFrame -> do
           frame <- (^. #gameLoop) <$> agentObs
           mbBuilder <- (`getUnit` builder) <$> agentObs
