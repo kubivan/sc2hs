@@ -228,6 +228,14 @@ trainProbes = do
       nexusCount = length nexuses
       optimalCount = assimCount * 3 + nexusCount * 16
       tasksToSchedule = min (optimalCount - expectedProbes) (nexusCount - scheduledProbes)
+  traceM . fmt $
+    "nexuses="
+      +|| nexusCount
+      ||+ "; optimal:"
+      +|| optimalCount
+      ||+ "; to schedule.."
+      +|| tasksToSchedule
+      ||+ ""
   replicateM_ (max 0 tasksToSchedule) (void (planTrain ProtossProbe))
 
 -- `Utils.dbg` ("trainProbes: optCount" ++ show optimalCount ++ " probes: " ++ show probeCount )
@@ -837,9 +845,14 @@ agentStepPhase (BuildOrderExecutor rootToMonitor obsPrev abilitiesPrev) =
     outcomes <- runPlanGraph
     case Map.lookup rootToMonitor outcomes of
       Just PlanFailed -> do
-        traceM . fmt $ "[build-order] root failed: " +|| rootToMonitor ||+ ""
+        traceM . fmt $ "[build-order] BUILD ORDER EXECUTOR PHASE FAILURE : " +|| rootToMonitor ||+ ""
         pure (BuildArmyAndWin obs deathBall)
-      Just PlanCompleted -> pure (BuildArmyAndWin obs deathBall)
+      Just PlanCompleted -> do
+        seenEnemies <- istarSeenEnemies <$> getIstar
+        traceM . fmt $ "[bot] BUILD ORDER EXECUTOR PHASE PlanCompleted : "
+        traceM . fmt $ "[bot] SEEN ENEMIES " +|| seenEnemies ||+ ""
+
+        pure (BuildArmyAndWin obs deathBall)
       _ -> pure (BuildOrderExecutor rootToMonitor obs abilities)
 agentStepPhase (BuildArmyAndWin obsPrev deathBall) =
   {-# SCC "agentStep:BuildArmyAndWin" #-}
