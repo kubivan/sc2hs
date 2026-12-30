@@ -24,15 +24,13 @@ import SC2.Grid
 import SC2.Ids.AbilityId
 import SC2.Ids.Deps
 import SC2.Ids.Ids
-import SC2.Ids.UnitTypeId
 import SC2.Proto.Data (Race (..))
 import SC2.Proto.Data qualified as Proto
 import SC2.Spatial
 import SC2.TilePos
 import "sc2monad" Utils
 
-import Plan hiding (unitHasOrder)
-import PlanM
+import Plan
 import SC2.TechTree
 import SC2.Utils
 import Squad
@@ -59,11 +57,9 @@ import Conduit
   , headC
   , lengthC
   , mapC
-  , runConduitPure
   , sinkList
   , sumC
   , yieldMany
-  , (.|)
   )
 import Data.Conduit
 import Data.Conduit.Combinators qualified as CC
@@ -75,26 +71,24 @@ import Control.Concurrent (forkIO)
 import Control.Monad
 import Control.Monad.Extra
 import Control.Monad.Trans.Maybe
-import Control.Monad.Trans.Reader
-import Control.Monad.Trans.State
 import Control.Monad.Writer.Strict
 
 import Data.Conduit.List qualified as CL
 import Data.HashMap.Strict qualified as HashMap
 import Data.HashSet qualified as HashSet
-import Data.List (isPrefixOf, partition, sortOn)
+import Data.List (partition, sortOn)
 import Data.Map qualified as Map
-import Data.Maybe (fromJust, isJust, isNothing, listToMaybe, mapMaybe, maybeToList)
+import Data.Maybe (fromJust, isJust, listToMaybe, mapMaybe)
 
 import Data.Set qualified as Set
 import Data.Word (Word32)
-import Debug.Trace (trace, traceM)
+import Debug.Trace (traceM)
 import Fmt (fmt, (+||), (||+))
 import Fmt qualified
 import Lens.Micro ((.~), (^.))
 import Lens.Micro.Extras (view)
 import Proto.S2clientprotocol.Error qualified as E
-import StepMonadUtils (agentUnitCost, siUnitRange, withObs)
+import StepMonadUtils (agentUnitCost, siUnitRange)
 import System.Random (newStdGen)
 
 import ArmyHeatMap
@@ -109,7 +103,6 @@ import ResourceFlow
   , ResourceRateState (..)
   )
 import ResourceFlowSM (unitCostRate, updateResourceRateSM)
-import SC2.Grid.Core (gridRemove)
 import SquadUtils (debugSquad, squadUnits)
 
 deathBall :: [Tech]
@@ -788,6 +781,7 @@ instance Agent BotAgent where
     asyncResult <- readTVarIO (chokeVar env)
     let errors = obs ^. #actionErrors
         obsRaw = obs ^. #observation
+
         pendingErrors = mapMaybe actionErrorToPending errors
         si' = maybe si (\result -> si{siAsyncStaticInfo = Just result}) asyncResult
         (phase', plan, ds') =
@@ -798,19 +792,13 @@ instance Agent BotAgent where
             (agentStepPhase phase >>= (\r -> updateResourceRateSM (botCommands plan) >> pure r))
 
         tracedResult = (BotAgent{botPhase = phase', botStaticInfo = si', botDynState = ds', botEnv = env}, plan)
-    -- frameCost = sum $ mapMaybe (actionCostSafe si') (botCommands plan)
 
-    -- traceM $ "!!! COMMANDS: " <> show commands
-    -- traceM $
-    --   "!!! actions: "
-    --     <> (show $ botCommands plan)
-    --     <> " income "
-    --     <> (show $ obsResources obsRaw)
+    -- liftIO $ gridToFile ("grids/grid" ++ show gameLoop ++ ".txt") (ds' ^. gridL)
     traceM . fmt $ "!!! RESOURCE COLLECTION RATE: " +|| rate (dsResourceRateState ds') ||+ ""
     unless (null errors) $
       traceM $
         "!!! action errors: " <> formatActionErrors errors
-    traceM $ "!!! actions: " <> show (obs ^. #actions)
+    -- traceM $ "!!! actions: " <> show (obs ^. #actions)
     pure tracedResult
 
 agentStepPhase :: BotPhase -> StepMonad BotDynamicState BotPhase
