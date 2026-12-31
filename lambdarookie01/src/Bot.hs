@@ -680,12 +680,12 @@ trainMassUnit uid = unlessM isFullLimit $ do
                 )
           )
       producersLen =
-        (length $ runC $ unitsSelf obs .| unitTypeC producerType)
-          + ( length $
-                runC $
-                  unitsSelf obs
-                    .| unitTypeC ProtossProbe
-                    .| filterC (\u -> unitHasOrder (unitToAbility (unitTraits si) producerType) u)
+        length (runC $ unitsSelf obs .| unitTypeC producerType)
+          + length
+            ( runC $
+                unitsSelf obs
+                  .| unitTypeC ProtossProbe
+                  .| filterC (unitHasOrder (unitToAbility (unitTraits si) producerType))
             )
       producersIdle =
         runC $
